@@ -92,7 +92,8 @@ auth-worker の alc-internal-proxy の allowlist には載せない。
 ### `POST /api/internal/lineworks/users/by-phone`
 
 電話番号からメンバーを引く (alc-tenko が、携帯への着信がどの社員からかを決めるときに Service Binding で呼ぶ)。body は `{"numbers":["…"]}`、
-応答は `{"users":[{"number":"<送られたまま>","user_id":"…"}]}`。携帯の番号 (070・080・090。`+81` の形も揃える) で、持ち主が 1 人に決まるものだけ。
+応答は `{"users":[{"number":"<送られたまま>","user_id":"…"}],"shared":["<送られたまま>"]}`。`users` は携帯の番号 (070・080・090。`+81` の形も揃える) で、
+持ち主が 1 人に決まるものだけ。`shared` は 2 人以上が同じ番号のもの (誰かは返さない)。
 メンバーの番号の一覧は返さない。`search` (4 桁以上の数字) を付けると、番号にそれを含むメンバーの id を `found` で返す。tenant・bot・失敗は users の口と同じ。
 
 ### `GET /api/internal/lineworks/login-activity?days=N[&bot_config_id=]`

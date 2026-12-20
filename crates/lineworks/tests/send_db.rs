@@ -1065,7 +1065,7 @@ async fn users_pages_and_bot_selection() {
     assert!(app.logs.lock().unwrap().is_empty());
 }
 
-/// by-phone の口: 携帯の番号の持ち主が 1 人に決まるものだけを返す。番号の一覧は返さず、users の口の JSON にも番号を出さない
+/// by-phone の口: 携帯の番号の持ち主が 1 人に決まるものと、2 人以上が同じ番号のもの (誰かは返さない) を分けて返す。番号の一覧は返さず、users の口の JSON にも番号を出さない
 #[tokio::test]
 async fn users_by_phone_returns_single_owners() {
     let t = tenant().await;
@@ -1088,12 +1088,15 @@ async fn users_by_phone_returns_single_owners() {
     let got = users_by_phone(&app, Some(&tid), none).await;
     assert_eq!(
         (got.status, got.json()),
-        (200, serde_json::json!({"users": [], "found": []}))
+        (
+            200,
+            serde_json::json!({"users": [], "shared": [], "found": []})
+        )
     );
     assert!(app.http.seen_gets.lock().unwrap().is_empty());
 
     let body = serde_json::json!({"numbers":
-        ["09000000001", "+819000000002", "08000000003", "07000000009", "0300000000"]});
+        ["09000000001", "+819000000002", "08000000003", "07000000009", "0300000000", "+81 80-0000-0003"]});
     let got = users_by_phone(&app, Some(&tid), body.clone()).await;
     assert_eq!(
         (got.status, got.json()),
@@ -1102,12 +1105,12 @@ async fn users_by_phone_returns_single_owners() {
             serde_json::json!({"users": [
                 {"number": "09000000001", "user_id": "a"},
                 {"number": "+819000000002", "user_id": "b"},
-            ], "found": []})
+            ], "shared": ["08000000003", "+81 80-0000-0003"], "found": []})
         )
     );
     assert_eq!(
         *app.logs.lock().unwrap(),
-        ["lineworks-by-phone: asked 5 matched 2 members 5 with_mobile 4"]
+        ["lineworks-by-phone: asked 6 matched 2 shared 2 members 5 with_mobile 4"]
     );
     // 番号の一部から探す (4 桁から。国番号付きの全部の番号でもよい)
     for (search, want) in [
@@ -1120,7 +1123,10 @@ async fn users_by_phone_returns_single_owners() {
         let got = users_by_phone(&app, Some(&tid), body).await;
         assert_eq!(
             (got.status, got.json()),
-            (200, serde_json::json!({"users": [], "found": want})),
+            (
+                200,
+                serde_json::json!({"users": [], "shared": [], "found": want})
+            ),
             "{search}"
         );
     }
