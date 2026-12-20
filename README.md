@@ -89,6 +89,12 @@ auth-worker の alc-internal-proxy の allowlist には載せない。
 - `GET https://www.worksapis.com/v1.0/users` を scope `directory.read` で、`responseMetaData.nextCursor` が無くなるまで (cursor は符号化して query へ)
 - 200: `[{"user_id": "…", "user_name": "姓 名" | null, "email": "…" | null}]` (rust の `LineworksMember`。notify の `already_registered` は呼び手が足す)
 
+### `POST /api/internal/lineworks/users/by-phone`
+
+電話番号からメンバーを引く (alc-tenko が、携帯への着信がどの社員からかを決めるときに Service Binding で呼ぶ)。body は `{"numbers":["…"]}`、
+応答は `{"users":[{"number":"<送られたまま>","user_id":"…"}]}`。携帯の番号 (070・080・090。`+81` の形も揃える) で、持ち主が 1 人に決まるものだけ。
+メンバーの番号の一覧は返さない。tenant・bot・失敗は users の口と同じ。
+
 ### `GET /api/internal/lineworks/login-activity?days=N[&bot_config_id=]`
 
 ログイン状況 (rust の `alc-notify::lineworks_login_activity` の計算全体。集計は `crates/lineworks/src/activity.rs`)。tenant と bot は users の口と同じ。

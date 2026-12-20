@@ -1,4 +1,4 @@
-//! 口は 6 つ (6 つ目の本番デプロイの確認 `GET /api/lineworks/deploy-check` は [`crate::deploy_check`])。どれも認証は持たない (入口は auth-worker からの Service Binding だけ。wrangler.toml と scripts/check-exposure.sh)。
+//! 口は 7 つ (7 つ目の本番デプロイの確認 `GET /api/lineworks/deploy-check` は [`crate::deploy_check`])。どれも認証は持たない (入口は auth-worker からの Service Binding だけ。wrangler.toml と scripts/check-exposure.sh)。
 //!
 //! ## `POST /api/internal/lineworks/send` (rust-alc-api の `alc-notify::lineworks_channels::send_text_internal` と同じ契約)
 //!
@@ -39,6 +39,14 @@
 //! - LINE WORKS が権限で断った (403) → 403 `{"error": "missing_scope", "scope": "directory.read", "message": …}`
 //!   (rust の notify の口と同じ)。ほかの失敗は 502 `upstream_error`
 //!
+//! ## `POST /api/internal/lineworks/users/by-phone`
+//!
+//! 電話番号からメンバーを引く (Service Binding 専用。alc-tenko が、携帯への着信がどの社員からかを決めるときに呼ぶ)。
+//! - tenant と bot は users の口と同じ (bot はいつも既定のもの)。body: `{"numbers": ["…"]}`
+//! - 応答: 200 `{"users": [{"number": "<送られたまま>", "user_id": "…"}]}`。携帯の番号 ([`crate::client::mobile`]) で、
+//!   持ち主が 1 人に決まるものだけ。**メンバーの番号の一覧は返さない**
+//! - 失敗は users の口と同じ
+//!
 //! ## `GET /api/internal/lineworks/login-activity?days=N[&bot_config_id=]` (Refs ippoan/rust-alc-api#747)
 //!
 //! ログイン状況 (rust の `alc-notify::lineworks_login_activity::get_login_activity` の計算全体。集計は [`crate::activity`])。
@@ -74,7 +82,7 @@ use uuid::Uuid;
 
 use crate::activity::{self, ActivityCache, ActivityError, LoginActivityEntry, DEFAULT_DAYS};
 use crate::client::{
-    Client, Content, Credentials, Destination, Endpoints, Http, LineworksMember, SendError,
+    mobile, Client, Content, Credentials, Destination, Endpoints, Http, LineworksMember, SendError,
     TokenCache, ALLOWED_SCOPES, AUDIT_SCOPE, DIRECTORY_SCOPE, SEND_SCOPE,
 };
 use crate::deploy_check::{self, DeployCheck, DEPLOY_CHECK_PATH};
@@ -84,18 +92,20 @@ pub const SEND_PATH: &str = "/api/internal/lineworks/send";
 pub const TOKEN_PATH: &str = "/api/internal/lineworks/token";
 pub const MESSAGES_PATH: &str = "/api/internal/lineworks/messages";
 pub const USERS_PATH: &str = "/api/internal/lineworks/users";
+pub const USERS_BY_PHONE_PATH: &str = "/api/internal/lineworks/users/by-phone";
 pub const LOGIN_ACTIVITY_PATH: &str = "/api/internal/lineworks/login-activity";
 pub const CHANNEL_INFO_PATH: &str = "/api/internal/lineworks/channel-info";
 
 /// Secrets Store の秘密値 (`SSO_ENCRYPTION_KEY`・`LINEWORKS_PRIVATE_KEY`) を引く口 (worker 本体の `src/lib.rs` が見る。
 /// ほかの path では Secrets Store を読まず、[`SendState`] の `sso_key`・`private_key` は `None`)。
 /// `sso_key`・`private_key` を使う口を足したらここにも足す (Bot 設定の保存は暗号化に `sso_key` を使う)
-pub const SECRET_PATHS: [&str; 8] = [
+pub const SECRET_PATHS: [&str; 9] = [
     SEND_PATH,
     DEPLOY_CHECK_PATH,
     TOKEN_PATH,
     MESSAGES_PATH,
     USERS_PATH,
+    USERS_BY_PHONE_PATH,
     LOGIN_ACTIVITY_PATH,
     CHANNEL_INFO_PATH,
     crate::bot_admin::BOT_CONFIGS_PATH,
@@ -130,6 +140,7 @@ pub fn router() -> Router<SendState> {
         .route(TOKEN_PATH, post(issue_token))
         .route(MESSAGES_PATH, post(send_message))
         .route(USERS_PATH, get(list_users))
+        .route(USERS_BY_PHONE_PATH, post(users_by_phone))
         .route(LOGIN_ACTIVITY_PATH, get(login_activity))
         .route(CHANNEL_INFO_PATH, get(channel_info))
         .route_layer(middleware::from_fn(require_tenant_header));
@@ -198,6 +209,28 @@ pub struct TokenBody {
 pub struct UsersQuery {
     #[serde(default)]
     pub bot_config_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ByPhoneBody {
+    pub numbers: Vec<String>,
+}
+
+/// 番号 (送られたまま) ごとの持ち主。携帯の番号でない・持ち主が居ない・2 人以上居る番号は出さない
+fn owners(numbers: Vec<String>, members: &[LineworksMember]) -> Vec<serde_json::Value> {
+    numbers
+        .into_iter()
+        .filter_map(|number| {
+            let key = mobile(&number)?;
+            let mut same = members.iter().filter(|m| m.mobiles.contains(&key));
+            match (same.next(), same.next()) {
+                (Some(m), None) => {
+                    Some(serde_json::json!({ "number": number, "user_id": m.user_id }))
+                }
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -520,6 +553,32 @@ async fn list_users(
         .await
         .map_err(|e| state.read_failed(e, DIRECTORY_SCOPE))?;
     Ok(Json(members))
+}
+
+async fn users_by_phone(
+    State(state): State<SendState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    Json(body): Json<ByPhoneBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // 携帯の番号が 1 つも無ければ LINE WORKS を引かない
+    if !body.numbers.iter().any(|n| mobile(n).is_some()) {
+        return Ok(Json(serde_json::json!({ "users": [] })));
+    }
+    let query = Query(UsersQuery {
+        bot_config_id: None,
+    });
+    let log = state.log.clone();
+    let Json(members) = list_users(State(state), Extension(TenantId(tenant_id)), query).await?;
+    let asked = body.numbers.len();
+    let users = owners(body.numbers, &members);
+    // 件数だけ (番号・名前・id は出さない)。メンバーに番号がどれだけ入っているかを、ここでしか測れない
+    log(&format!(
+        "lineworks-by-phone: asked {asked} matched {} members {} with_mobile {}",
+        users.len(),
+        members.len(),
+        members.iter().filter(|m| !m.mobiles.is_empty()).count(),
+    ));
+    Ok(Json(serde_json::json!({ "users": users })))
 }
 
 async fn channel_info(

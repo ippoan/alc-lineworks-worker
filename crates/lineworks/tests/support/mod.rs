@@ -26,7 +26,7 @@ use lineworks::client::{Endpoints, Http, HttpError, HttpRequest, HttpResponse, T
 pub use lineworks::CHANNEL_INFO_PATH;
 use lineworks::{
     router, DeployCheck, SendState, SentRecord, DEPLOY_CHECK_PATH, LOGIN_ACTIVITY_PATH,
-    MESSAGES_PATH, SEND_PATH, TOKEN_PATH, USERS_PATH,
+    MESSAGES_PATH, SEND_PATH, TOKEN_PATH, USERS_BY_PHONE_PATH, USERS_PATH,
 };
 use rsa::pkcs8::{EncodePrivateKey, LineEnding};
 use rsa::RsaPrivateKey;
@@ -620,6 +620,11 @@ pub async fn get_path(app: &App, path: &str, tenant: Option<&str>, query: &str) 
 
 pub async fn users(app: &App, tenant: Option<&str>, query: &str) -> Got {
     get_path(app, USERS_PATH, tenant, query).await
+}
+
+pub async fn users_by_phone(app: &App, tenant: Option<&str>, body: serde_json::Value) -> Got {
+    let body = serde_json::to_vec(&body).unwrap();
+    call_with(app, "POST", USERS_BY_PHONE_PATH, tenant, body).await
 }
 
 pub async fn login_activity(app: &App, tenant: Option<&str>, query: &str) -> Got {
