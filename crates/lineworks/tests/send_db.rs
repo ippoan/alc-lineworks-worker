@@ -1071,10 +1071,10 @@ async fn users_by_phone_returns_single_owners() {
     let t = tenant().await;
     bot(t, "main", "lineworks", true).await;
     let page = r#"{"users":[
-        {"userId":"a","cellPhone":"+81 090-0000-0001","telephone":"090-0000-0001"},
+        {"userId":"a","userName":{"lastName":"山田","firstName":"太郎"},"cellPhone":"+81 090-0000-0001","telephone":"090-0000-0001"},
         {"userId":"b","cellPhone":"+81 90-0000-0002","telephone":"03-0000-0000"},
         {"userId":"c","telephone":"080-0000-0003"},
-        {"userId":"d","cellPhone":"080-0000-0003"},
+        {"userId":"d","userName":{"lastName":"鈴木","firstName":"花子"},"cellPhone":"080-0000-0003"},
         {"userId":"e"}]}"#;
     let app = app(Opts {
         http: FakeLineworks::default().on_get(USERS_URL, 200, page, None),
@@ -1103,8 +1103,8 @@ async fn users_by_phone_returns_single_owners() {
         (
             200,
             serde_json::json!({"users": [
-                {"number": "09000000001", "user_id": "a"},
-                {"number": "+819000000002", "user_id": "b"},
+                {"number": "09000000001", "user_id": "a", "name": "山田 太郎"},
+                {"number": "+819000000002", "user_id": "b", "name": null},
             ], "shared": ["08000000003", "+81 80-0000-0003"], "found": []})
         )
     );
