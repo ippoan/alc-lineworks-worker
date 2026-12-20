@@ -43,8 +43,9 @@
 //!
 //! 電話番号からメンバーを引く (Service Binding 専用。alc-tenko が、携帯への着信がどの社員からかを決めるときに呼ぶ)。
 //! - tenant と bot は users の口と同じ (bot はいつも既定のもの)。body: `{"numbers": ["…"]}`
-//! - 応答: 200 `{"users": [{"number": "<送られたまま>", "user_id": "…"}]}`。携帯の番号 ([`crate::client::mobile`]) で、
-//!   持ち主が 1 人に決まるものだけ。**メンバーの番号の一覧は返さない**
+//! - 応答: 200 `{"users": [{"number": "<送られたまま>", "user_id": "…"}], "shared": ["<送られたまま>"]}`。`users` は携帯の番号
+//!   ([`crate::client::mobile`]) で、持ち主が 1 人に決まるものだけ。`shared` は持ち主が 2 人以上居る番号 (誰かは返さない)。
+//!   **メンバーの番号の一覧は返さない**
 //! - body に `"search": "<番号の一部>"` が在れば、携帯の番号にその数字を含むメンバーの id も返す (`"found": ["<user_id>", …]`。
 //!   4 桁未満は空。管理画面が電話番号から人を探すのに使う)
 //! - 失敗は users の口と同じ
@@ -230,21 +231,26 @@ fn search_digits(s: &str) -> Option<String> {
     (digits.len() >= SEARCH_MIN_DIGITS).then_some(digits)
 }
 
-/// 番号 (送られたまま) ごとの持ち主。携帯の番号でない・持ち主が居ない・2 人以上居る番号は出さない
-fn owners(numbers: Vec<String>, members: &[LineworksMember]) -> Vec<serde_json::Value> {
-    numbers
-        .into_iter()
-        .filter_map(|number| {
-            let key = mobile(&number)?;
-            let mut same = members.iter().filter(|m| m.mobiles.contains(&key));
-            match (same.next(), same.next()) {
-                (Some(m), None) => {
-                    Some(serde_json::json!({ "number": number, "user_id": m.user_id }))
-                }
-                _ => None,
+/// 番号 (送られたまま) ごとの持ち主と、持ち主が 2 人以上居る番号。携帯の番号でない・持ち主が居ない番号はどちらにも出さない
+fn owners(
+    numbers: Vec<String>,
+    members: &[LineworksMember],
+) -> (Vec<serde_json::Value>, Vec<String>) {
+    let (mut users, mut shared) = (Vec::new(), Vec::new());
+    for number in numbers {
+        let key = mobile(&number);
+        let mut same = members
+            .iter()
+            .filter(|m| key.as_ref().is_some_and(|k| m.mobiles.contains(k)));
+        match (same.next(), same.next()) {
+            (Some(m), None) => {
+                users.push(serde_json::json!({ "number": number, "user_id": m.user_id }))
             }
-        })
-        .collect()
+            (Some(_), Some(_)) => shared.push(number),
+            _ => {}
+        }
+    }
+    (users, shared)
 }
 
 #[derive(Debug, Deserialize)]
@@ -577,7 +583,9 @@ async fn users_by_phone(
     // 携帯の番号が 1 つも無ければ LINE WORKS を引かない
     let search = body.search.as_deref().and_then(search_digits);
     if search.is_none() && !body.numbers.iter().any(|n| mobile(n).is_some()) {
-        return Ok(Json(serde_json::json!({ "users": [], "found": [] })));
+        return Ok(Json(
+            serde_json::json!({ "users": [], "shared": [], "found": [] }),
+        ));
     }
     let query = Query(UsersQuery {
         bot_config_id: None,
@@ -585,11 +593,12 @@ async fn users_by_phone(
     let log = state.log.clone();
     let Json(members) = list_users(State(state), Extension(TenantId(tenant_id)), query).await?;
     let asked = body.numbers.len();
-    let users = owners(body.numbers, &members);
+    let (users, shared) = owners(body.numbers, &members);
     // 件数だけ (番号・名前・id は出さない)。メンバーに番号がどれだけ入っているかを、ここでしか測れない
     log(&format!(
-        "lineworks-by-phone: asked {asked} matched {} members {} with_mobile {}",
+        "lineworks-by-phone: asked {asked} matched {} shared {} members {} with_mobile {}",
         users.len(),
+        shared.len(),
         members.len(),
         members.iter().filter(|m| !m.mobiles.is_empty()).count(),
     ));
@@ -602,7 +611,9 @@ async fn users_by_phone(
         })
         .map(|m| &m.user_id)
         .collect();
-    Ok(Json(serde_json::json!({ "users": users, "found": found })))
+    Ok(Json(
+        serde_json::json!({ "users": users, "shared": shared, "found": found }),
+    ))
 }
 
 async fn channel_info(
