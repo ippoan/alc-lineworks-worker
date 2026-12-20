@@ -1088,7 +1088,7 @@ async fn users_by_phone_returns_single_owners() {
     let got = users_by_phone(&app, Some(&tid), none).await;
     assert_eq!(
         (got.status, got.json()),
-        (200, serde_json::json!({"users": []}))
+        (200, serde_json::json!({"users": [], "found": []}))
     );
     assert!(app.http.seen_gets.lock().unwrap().is_empty());
 
@@ -1102,13 +1102,28 @@ async fn users_by_phone_returns_single_owners() {
             serde_json::json!({"users": [
                 {"number": "09000000001", "user_id": "a"},
                 {"number": "+819000000002", "user_id": "b"},
-            ]})
+            ], "found": []})
         )
     );
     assert_eq!(
         *app.logs.lock().unwrap(),
         ["lineworks-by-phone: asked 5 matched 2 members 5 with_mobile 4"]
     );
+    // 番号の一部から探す (4 桁から。国番号付きの全部の番号でもよい)
+    for (search, want) in [
+        ("0003", vec!["c", "d"]),
+        ("+81 90-0000-0001", vec!["a"]),
+        ("003", vec![]),
+        ("9999", vec![]),
+    ] {
+        let body = serde_json::json!({ "search": search });
+        let got = users_by_phone(&app, Some(&tid), body).await;
+        assert_eq!(
+            (got.status, got.json()),
+            (200, serde_json::json!({"users": [], "found": want})),
+            "{search}"
+        );
+    }
     let got = users(&app, Some(&tid), "").await;
     assert!(!String::from_utf8(got.body).unwrap().contains("0000"));
 

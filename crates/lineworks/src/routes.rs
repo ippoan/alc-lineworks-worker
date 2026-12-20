@@ -45,6 +45,8 @@
 //! - tenant と bot は users の口と同じ (bot はいつも既定のもの)。body: `{"numbers": ["…"]}`
 //! - 応答: 200 `{"users": [{"number": "<送られたまま>", "user_id": "…"}]}`。携帯の番号 ([`crate::client::mobile`]) で、
 //!   持ち主が 1 人に決まるものだけ。**メンバーの番号の一覧は返さない**
+//! - body に `"search": "<番号の一部>"` が在れば、携帯の番号にその数字を含むメンバーの id も返す (`"found": ["<user_id>", …]`。
+//!   4 桁未満は空。管理画面が電話番号から人を探すのに使う)
 //! - 失敗は users の口と同じ
 //!
 //! ## `GET /api/internal/lineworks/login-activity?days=N[&bot_config_id=]` (Refs ippoan/rust-alc-api#747)
@@ -213,7 +215,19 @@ pub struct UsersQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct ByPhoneBody {
+    #[serde(default)]
     pub numbers: Vec<String>,
+    #[serde(default)]
+    pub search: Option<String>,
+}
+
+/// 探せる最短の桁数 (短いと大勢が当たる)
+const SEARCH_MIN_DIGITS: usize = 4;
+
+/// 探す数字。携帯の番号の形ならそろえ、そうでなければ数字だけにする。短ければ `None`
+fn search_digits(s: &str) -> Option<String> {
+    let digits = mobile(s).unwrap_or_else(|| s.chars().filter(char::is_ascii_digit).collect());
+    (digits.len() >= SEARCH_MIN_DIGITS).then_some(digits)
 }
 
 /// 番号 (送られたまま) ごとの持ち主。携帯の番号でない・持ち主が居ない・2 人以上居る番号は出さない
@@ -561,8 +575,9 @@ async fn users_by_phone(
     Json(body): Json<ByPhoneBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // 携帯の番号が 1 つも無ければ LINE WORKS を引かない
-    if !body.numbers.iter().any(|n| mobile(n).is_some()) {
-        return Ok(Json(serde_json::json!({ "users": [] })));
+    let search = body.search.as_deref().and_then(search_digits);
+    if search.is_none() && !body.numbers.iter().any(|n| mobile(n).is_some()) {
+        return Ok(Json(serde_json::json!({ "users": [], "found": [] })));
     }
     let query = Query(UsersQuery {
         bot_config_id: None,
@@ -578,7 +593,16 @@ async fn users_by_phone(
         members.len(),
         members.iter().filter(|m| !m.mobiles.is_empty()).count(),
     ));
-    Ok(Json(serde_json::json!({ "users": users })))
+    let found: Vec<_> = members
+        .iter()
+        .filter(|m| {
+            search
+                .as_ref()
+                .is_some_and(|q| m.mobiles.iter().any(|n| n.contains(q.as_str())))
+        })
+        .map(|m| &m.user_id)
+        .collect();
+    Ok(Json(serde_json::json!({ "users": users, "found": found })))
 }
 
 async fn channel_info(
