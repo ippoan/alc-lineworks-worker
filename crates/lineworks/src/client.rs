@@ -569,6 +569,9 @@ pub struct LineworksMember {
     pub user_id: String,
     pub user_name: Option<String>,
     pub email: Option<String>,
+    /// 携帯の番号 ([`mobile`] で揃えたもの)。by-phone の口が突き合わせに使うだけで、**応答の JSON には出さない**
+    #[serde(skip)]
+    pub mobiles: Vec<String>,
 }
 
 /// トークルームの情報のうち使う項目 (名前だけ)
@@ -592,6 +595,9 @@ struct UserEntry {
     #[serde(rename = "userName")]
     user_name: Option<UserName>,
     email: Option<String>,
+    #[serde(rename = "cellPhone")]
+    cell_phone: Option<String>,
+    telephone: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -608,9 +614,39 @@ struct ResponseMetaData {
     next_cursor: Option<String>,
 }
 
+/// 携帯の番号 (070・080・090) を `09012345678` の形に揃える。携帯の番号でなければ `None` (会社の代表番号などで人を
+/// 決めない)。LINE WORKS には `+81 90-…` のほか、国番号の後に 0 が残る `+81 090-…` の形も入っている
+pub fn mobile(s: &str) -> Option<String> {
+    // 人が手で入れた値なので、全角も受ける
+    let s: String = s
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '０'..='９' | '＋' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .collect();
+    let digits: String = s.chars().filter(char::is_ascii_digit).collect();
+    let local = match digits.strip_prefix("81") {
+        Some(rest) if s.starts_with('+') => {
+            format!("0{}", rest.strip_prefix('0').unwrap_or(rest))
+        }
+        _ => digits,
+    };
+    let ok = local.len() == 11 && ["070", "080", "090"].iter().any(|p| local.starts_with(p));
+    ok.then_some(local)
+}
+
 /// 表示名は「姓 名」(前後の空白は落とす。`userName` が無ければ `None`。rust と同じ)
 fn member(u: UserEntry) -> LineworksMember {
+    let mut mobiles: Vec<String> = [u.cell_phone, u.telephone]
+        .iter()
+        .flatten()
+        .filter_map(|n| mobile(n))
+        .collect();
+    mobiles.dedup();
     LineworksMember {
+        mobiles,
         user_id: u.user_id,
         user_name: u.user_name.map(|n| {
             format!(
@@ -694,6 +730,30 @@ pub(crate) mod tests {
     use super::*;
     use crate::jwt::tests::pkcs8_pem;
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn mobile_numbers_are_aligned() {
+        for same in [
+            "090-0000-0001",
+            "09000000001",
+            "+81 90-0000-0001",
+            "+81 090-0000-0001",
+            " +819000000001",
+            "＋８１ ９０－００００－０００１",
+        ] {
+            assert_eq!(mobile(same).as_deref(), Some("09000000001"), "{same}");
+        }
+        // 固定電話・桁違い・外国・空
+        for none in [
+            "03-0000-0000",
+            "090-0000",
+            "+1 90-0000-00001",
+            "8190000000",
+            "",
+        ] {
+            assert_eq!(mobile(none), None, "{none}");
+        }
+    }
 
     /// 偽の HTTP: 受けた要求を記録し、URL の頭で応答を決める (無ければ届かない)。GET は `gets` の上から順に見る
     #[derive(Default)]
@@ -1181,6 +1241,7 @@ pub(crate) mod tests {
             user_id: id.into(),
             user_name: name.map(Into::into),
             email: email.map(Into::into),
+            mobiles: Vec::new(),
         };
         assert_eq!(
             got,

@@ -1065,6 +1065,58 @@ async fn users_pages_and_bot_selection() {
     assert!(app.logs.lock().unwrap().is_empty());
 }
 
+/// by-phone の口: 携帯の番号の持ち主が 1 人に決まるものだけを返す。番号の一覧は返さず、users の口の JSON にも番号を出さない
+#[tokio::test]
+async fn users_by_phone_returns_single_owners() {
+    let t = tenant().await;
+    bot(t, "main", "lineworks", true).await;
+    let page = r#"{"users":[
+        {"userId":"a","cellPhone":"+81 090-0000-0001","telephone":"090-0000-0001"},
+        {"userId":"b","cellPhone":"+81 90-0000-0002","telephone":"03-0000-0000"},
+        {"userId":"c","telephone":"080-0000-0003"},
+        {"userId":"d","cellPhone":"080-0000-0003"},
+        {"userId":"e"}]}"#;
+    let app = app(Opts {
+        http: FakeLineworks::default().on_get(USERS_URL, 200, page, None),
+        ..Default::default()
+    })
+    .await;
+    let tid = t.to_string();
+
+    // 携帯の番号が無ければ LINE WORKS を引かない
+    let none = serde_json::json!({"numbers": ["0300000000"]});
+    let got = users_by_phone(&app, Some(&tid), none).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (200, serde_json::json!({"users": []}))
+    );
+    assert!(app.http.seen_gets.lock().unwrap().is_empty());
+
+    let body = serde_json::json!({"numbers":
+        ["09000000001", "+819000000002", "08000000003", "07000000009", "0300000000"]});
+    let got = users_by_phone(&app, Some(&tid), body.clone()).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (
+            200,
+            serde_json::json!({"users": [
+                {"number": "09000000001", "user_id": "a"},
+                {"number": "+819000000002", "user_id": "b"},
+            ]})
+        )
+    );
+    assert_eq!(
+        *app.logs.lock().unwrap(),
+        ["lineworks-by-phone: asked 5 matched 2 members 5 with_mobile 4"]
+    );
+    let got = users(&app, Some(&tid), "").await;
+    assert!(!String::from_utf8(got.body).unwrap().contains("0000"));
+
+    assert_eq!(users_by_phone(&app, None, body.clone()).await.status, 401);
+    let empty = tenant().await.to_string();
+    assert_eq!(users_by_phone(&app, Some(&empty), body).await.status, 404);
+}
+
 /// users の口の誤り: 401・404 (別 tenant の bot = RLS + WHERE tenant_id)・400 (query が読めない)・
 /// LINE WORKS が権限で断った 403 `missing_scope`・ほかの上流の失敗 502 (本文は載せない)・DB の失敗 500
 #[tokio::test]

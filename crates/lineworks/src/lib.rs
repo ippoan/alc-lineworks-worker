@@ -23,5 +23,5 @@ pub mod routes;
 pub use deploy_check::{DeployCheck, SentRecord, DEPLOY_CHECK_PATH};
 pub use routes::{
     router, LogSink, Now, SendState, CHANNEL_INFO_PATH, LOGIN_ACTIVITY_PATH, MESSAGES_PATH,
-    SECRET_PATHS, SEND_PATH, TOKEN_PATH, USERS_PATH,
+    SECRET_PATHS, SEND_PATH, TOKEN_PATH, USERS_BY_PHONE_PATH, USERS_PATH,
 };
