@@ -43,8 +43,8 @@
 //!
 //! 電話番号からメンバーを引く (Service Binding 専用。alc-tenko が、携帯への着信がどの社員からかを決めるときに呼ぶ)。
 //! - tenant と bot は users の口と同じ (bot はいつも既定のもの)。body: `{"numbers": ["…"]}`
-//! - 応答: 200 `{"users": [{"number": "<送られたまま>", "user_id": "…"}], "shared": ["<送られたまま>"]}`。`users` は携帯の番号
-//!   ([`crate::client::mobile`]) で、持ち主が 1 人に決まるものだけ。`shared` は持ち主が 2 人以上居る番号 (誰かは返さない)。
+//! - 応答: 200 `{"users": [{"number": "<送られたまま>", "user_id": "…", "name": "姓 名" | null}], "shared": ["<送られたまま>"]}`。`users` は携帯の番号
+//!   ([`crate::client::mobile`]) で、持ち主が 1 人に決まるものだけ。`shared` は持ち主が 2 人以上居る番号 (誰かは返さない。名前も返さない)。
 //!   **メンバーの番号の一覧は返さない**
 //! - body に `"search": "<番号の一部>"` が在れば、携帯の番号にその数字を含むメンバーの id も返す (`"found": ["<user_id>", …]`。
 //!   4 桁未満は空。管理画面が電話番号から人を探すのに使う)
@@ -243,9 +243,9 @@ fn owners(
             .iter()
             .filter(|m| key.as_ref().is_some_and(|k| m.mobiles.contains(k)));
         match (same.next(), same.next()) {
-            (Some(m), None) => {
-                users.push(serde_json::json!({ "number": number, "user_id": m.user_id }))
-            }
+            (Some(m), None) => users.push(serde_json::json!({
+                "number": number, "user_id": m.user_id, "name": m.user_name
+            })),
             (Some(_), Some(_)) => shared.push(number),
             _ => {}
         }
