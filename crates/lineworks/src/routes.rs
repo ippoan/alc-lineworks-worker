@@ -1242,8 +1242,7 @@ mod tests {
         ] {
             assert_eq!(
                 err(image_file(ImageType::Png, &data, name).unwrap_err()),
-                invalid,
-                "{name}"
+                invalid
             );
         }
         let too_large = (
