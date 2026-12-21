@@ -7,6 +7,12 @@
 //!   `…/users/{user_id}/messages` に `{"content":{"type":"text","text":…}}` か
 //!   `{"content":{"type":"image","originalContentUrl":…,"previewImageUrl":…}}` (画像は URL 渡し。LINE WORKS が取りに行く)
 //!
+//! - トークルームの作成 (Refs ippoan/alc-app#1182): `POST …/bots/{bot_id}/channels` に `{"members":[…],"title":…}`
+//!   (scope `bot`)。応答の `channelId` を返す
+//! - 画像のバイト列の送信: `POST …/bots/{bot_id}/attachments` に `{"fileName":…}` → 応答の `uploadUrl` へ multipart/form-data
+//!   (`resourceName`・`Filedata` の部。auth-worker の `uploadImage` と同じ) → `{"content":{"type":"image","fileId":…}}` を送る。
+//!   **`uploadUrl` は秘密値扱い** (ログ・エラーの文に出さない)
+//!
 //! - 読み取り (Refs ippoan/rust-alc-api#747。rust の `list_org_users`・`fetch_audit_csv`・`fetch_board_activity_lower_bound`):
 //!   `GET https://www.worksapis.com/v1.0/users` (cursor で全ページ、scope `directory.read`)・
 //!   `GET …/v1.0/audits/logs/download` (scope `audit.read`。302 の `Location` 先にも `Authorization` を付け直す)・
@@ -59,7 +65,8 @@ pub const TOKEN_EXPIRY_MARGIN_SECS: u64 = 60;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequest {
     pub url: String,
-    pub content_type: &'static str,
+    /// `Content-Type` の値 (multipart は boundary 入り)
+    pub content_type: String,
     /// `Authorization` の値 (`Bearer …`)。token の取得では無い
     pub authorization: Option<String>,
     pub body: Vec<u8>,
@@ -120,6 +127,15 @@ pub enum Destination {
     User(String),
 }
 
+/// 画像のバイト列 (LINE WORKS へ添付として上げてから送る)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageFile {
+    pub file_name: String,
+    /// `image/png`・`image/jpeg`・`image/webp`・`image/gif`
+    pub content_type: &'static str,
+    pub data: Vec<u8>,
+}
+
 /// 送る中身
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Content<'a> {
@@ -158,6 +174,10 @@ pub enum SendError {
     ReadParse(&'static str),
     /// 3xx に `Location` が無い・https でない・辿る回数が上限を超えた
     Redirect(&'static str),
+    /// 書き込み (段の名前: `channel` / `attachment` / `upload`) が 2xx 以外
+    WriteStatus(&'static str, u16, Option<String>),
+    /// 書き込みの応答が読めない (`uploadUrl` が https でないときも)
+    WriteParse(&'static str),
 }
 
 impl SendError {
@@ -168,9 +188,10 @@ impl SendError {
                 .is_some_and(|c| c.to_ascii_lowercase().contains("forbidden"))
         };
         match self {
-            Self::TokenStatus(s, c) | Self::SendStatus(s, c) | Self::ReadStatus(_, s, c) => {
-                *s == 403 || forbidden(c)
-            }
+            Self::TokenStatus(s, c)
+            | Self::SendStatus(s, c)
+            | Self::ReadStatus(_, s, c)
+            | Self::WriteStatus(_, s, c) => *s == 403 || forbidden(c),
             _ => false,
         }
     }
@@ -190,6 +211,10 @@ impl std::fmt::Display for SendError {
             }
             Self::ReadParse(stage) => write!(f, "Read {stage} failed: parse"),
             Self::Redirect(stage) => write!(f, "Read {stage} failed: redirect"),
+            Self::WriteStatus(stage, s, c) => {
+                write!(f, "Write {stage} failed: HTTP {s}{}", code(c))
+            }
+            Self::WriteParse(stage) => write!(f, "Write {stage} failed: parse"),
         }
     }
 }
@@ -242,6 +267,93 @@ pub fn message_body(content: Content<'_>) -> Vec<u8> {
     serde_json::json!({ "content": content })
         .to_string()
         .into_bytes()
+}
+
+/// 添付 (fileId) の画像を送る本文
+pub fn image_file_body(file_id: &str) -> Vec<u8> {
+    serde_json::json!({ "content": { "type": "image", "fileId": file_id } })
+        .to_string()
+        .into_bytes()
+}
+
+/// トークルームの作成の URL
+pub fn channel_create_url(endpoints: &Endpoints, bot_id: &str) -> String {
+    format!("{}{bot_id}/channels", endpoints.bots)
+}
+
+pub fn channel_create_body(members: &[String], title: &str) -> Vec<u8> {
+    serde_json::json!({ "members": members, "title": title })
+        .to_string()
+        .into_bytes()
+}
+
+/// 添付の登録 (アップロード先を貰う) の URL
+pub fn attachment_url(endpoints: &Endpoints, bot_id: &str) -> String {
+    format!("{}{bot_id}/attachments", endpoints.bots)
+}
+
+pub fn attachment_body(file_name: &str) -> Vec<u8> {
+    serde_json::json!({ "fileName": file_name })
+        .to_string()
+        .into_bytes()
+}
+
+/// multipart の boundary (本文の SHA-256 から作る。本文が自分の hash の hex を含むことは事実上ない。乱数を使わず決まる)
+pub fn multipart_boundary(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let hex: String = Sha256::digest(data)
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("alc-lineworks-{hex}")
+}
+
+/// アップロードの本文 (multipart/form-data の `resourceName` と `Filedata`。auth-worker の `uploadImage` と同じ部)。
+/// `file_name` は呼び手が `"`・改行・制御文字を断ってある
+pub fn multipart_body(boundary: &str, image: &ImageFile) -> Vec<u8> {
+    let name = &image.file_name;
+    let mut out = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"resourceName\"\r\n\r\n{name}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"Filedata\"; filename=\"{name}\"\r\n\
+         Content-Type: {}\r\n\r\n",
+        image.content_type
+    )
+    .into_bytes();
+    out.extend_from_slice(&image.data);
+    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    out
+}
+
+#[derive(Deserialize)]
+struct AttachmentResponse {
+    #[serde(rename = "fileId")]
+    file_id: String,
+    #[serde(rename = "uploadUrl")]
+    upload_url: String,
+}
+
+/// 添付の登録の応答 → (fileId, uploadUrl)。uploadUrl は https だけ
+pub fn parse_attachment_response(body: &[u8]) -> Option<(String, String)> {
+    let a: AttachmentResponse = serde_json::from_slice(body).ok()?;
+    a.upload_url
+        .starts_with("https://")
+        .then_some((a.file_id, a.upload_url))
+}
+
+/// アップロードの応答に `fileId` があればそれ (auth-worker と同じく、登録の応答の fileId より優先する)
+pub fn uploaded_file_id(body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    v.get("fileId")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+#[derive(Deserialize)]
+struct ChannelCreateResponse {
+    #[serde(rename = "channelId")]
+    channel_id: String,
 }
 
 /// LINE WORKS のエラーの応答から code だけを拾う (`code` か `error`。英数字と `_.-` の 64 文字までのときだけ)
@@ -350,7 +462,7 @@ impl Client<'_> {
             .http
             .post(HttpRequest {
                 url: self.endpoints.token.clone(),
-                content_type: "application/x-www-form-urlencoded",
+                content_type: "application/x-www-form-urlencoded".to_owned(),
                 authorization: None,
                 body: form.into_bytes(),
             })
@@ -376,13 +488,86 @@ impl Client<'_> {
         let (token, _) = self
             .access_token(creds, private_key_pem, SEND_SCOPE)
             .await?;
+        self.post_message(&token, &creds.bot_id, dest, message_body(content))
+            .await
+    }
+
+    /// 画像のバイト列を添付として上げてから送る (登録 → アップロード → fileId で送信。3 段とも同じ token)
+    pub async fn send_image_file(
+        &self,
+        creds: &Credentials,
+        private_key_pem: &str,
+        dest: &Destination,
+        image: &ImageFile,
+    ) -> Result<(), SendError> {
+        let (token, _) = self
+            .access_token(creds, private_key_pem, SEND_SCOPE)
+            .await?;
+        let body = self
+            .post_step(
+                attachment_url(self.endpoints, &creds.bot_id),
+                "application/json".to_owned(),
+                &token,
+                attachment_body(&image.file_name),
+                "attachment",
+            )
+            .await?;
+        let (file_id, upload_url) =
+            parse_attachment_response(&body).ok_or(SendError::WriteParse("attachment"))?;
+        let boundary = multipart_boundary(&image.data);
+        let uploaded = self
+            .post_step(
+                upload_url,
+                format!("multipart/form-data; boundary={boundary}"),
+                &token,
+                multipart_body(&boundary, image),
+                "upload",
+            )
+            .await?;
+        let file_id = uploaded_file_id(&uploaded).unwrap_or(file_id);
+        self.post_message(&token, &creds.bot_id, dest, image_file_body(&file_id))
+            .await
+    }
+
+    /// トークルームを作り、その id を返す (scope `bot`)
+    pub async fn create_channel(
+        &self,
+        creds: &Credentials,
+        private_key_pem: &str,
+        members: &[String],
+        title: &str,
+    ) -> Result<String, SendError> {
+        let (token, _) = self
+            .access_token(creds, private_key_pem, SEND_SCOPE)
+            .await?;
+        let body = self
+            .post_step(
+                channel_create_url(self.endpoints, &creds.bot_id),
+                "application/json".to_owned(),
+                &token,
+                channel_create_body(members, title),
+                "channel",
+            )
+            .await?;
+        let created: ChannelCreateResponse =
+            serde_json::from_slice(&body).map_err(|_| SendError::WriteParse("channel"))?;
+        Ok(created.channel_id)
+    }
+
+    async fn post_message(
+        &self,
+        token: &str,
+        bot_id: &str,
+        dest: &Destination,
+        body: Vec<u8>,
+    ) -> Result<(), SendError> {
         let resp = self
             .http
             .post(HttpRequest {
-                url: message_url(self.endpoints, &creds.bot_id, dest),
-                content_type: "application/json",
+                url: message_url(self.endpoints, bot_id, dest),
+                content_type: "application/json".to_owned(),
                 authorization: Some(format!("Bearer {token}")),
-                body: message_body(content),
+                body,
             })
             .await
             .map_err(|_| SendError::Transport("send"))?;
@@ -390,6 +575,36 @@ impl Client<'_> {
             Ok(())
         } else {
             Err(SendError::SendStatus(resp.status, error_code(&resp.body)))
+        }
+    }
+
+    /// 書き込みの POST 1 本 (2xx の本文を返す。失敗は段の名前と status・code だけ)
+    async fn post_step(
+        &self,
+        url: String,
+        content_type: String,
+        token: &str,
+        body: Vec<u8>,
+        stage: &'static str,
+    ) -> Result<Vec<u8>, SendError> {
+        let resp = self
+            .http
+            .post(HttpRequest {
+                url,
+                content_type,
+                authorization: Some(format!("Bearer {token}")),
+                body,
+            })
+            .await
+            .map_err(|_| SendError::Transport(stage))?;
+        if (200..300).contains(&resp.status) {
+            Ok(resp.body)
+        } else {
+            Err(SendError::WriteStatus(
+                stage,
+                resp.status,
+                error_code(&resp.body),
+            ))
         }
     }
 
@@ -983,6 +1198,14 @@ pub(crate) mod tests {
                 SendError::SendStatus(403, Some("FORBIDDEN".into())),
                 "Send failed: HTTP 403 (FORBIDDEN)",
             ),
+            (
+                SendError::WriteStatus("upload", 500, None),
+                "Write upload failed: HTTP 500",
+            ),
+            (
+                SendError::WriteParse("attachment"),
+                "Write attachment failed: parse",
+            ),
         ];
         for (e, want) in cases {
             assert_eq!(e.to_string(), want);
@@ -1508,5 +1731,235 @@ pub(crate) mod tests {
             .fetch_board_activity_lower_bound(&creds(), &pkcs8_pem(), since)
             .await;
         assert_eq!(got, Err(SendError::ReadStatus("boards", 403, None)));
+    }
+
+    fn png() -> ImageFile {
+        ImageFile {
+            file_name: "1.png".into(),
+            content_type: "image/png",
+            data: vec![0x89, b'P', b'N', b'G', 0, 0xff],
+        }
+    }
+
+    /// トークルームの作成・添付の登録・アップロード・fileId の送信の URL と本文の形
+    #[test]
+    fn write_shapes() {
+        let e = Endpoints::default();
+        assert_eq!(
+            channel_create_url(&e, "b1"),
+            "https://www.worksapis.com/v1.0/bots/b1/channels"
+        );
+        assert_eq!(
+            attachment_url(&e, "b1"),
+            "https://www.worksapis.com/v1.0/bots/b1/attachments"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&channel_create_body(
+            &["u1".into(), "u2".into()],
+            "alc報告 \"x\"",
+        ))
+        .unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"members": ["u1", "u2"], "title": "alc報告 \"x\""})
+        );
+        let body: serde_json::Value = serde_json::from_slice(&attachment_body("1.png")).unwrap();
+        assert_eq!(body, serde_json::json!({"fileName": "1.png"}));
+        let body: serde_json::Value = serde_json::from_slice(&image_file_body("f-1")).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"content": {"type": "image", "fileId": "f-1"}})
+        );
+
+        // boundary は本文で決まる (同じ本文なら同じ、違えば違う)
+        let img = png();
+        let b = multipart_boundary(&img.data);
+        assert_eq!(b, multipart_boundary(&img.data));
+        assert_ne!(b, multipart_boundary(b"other"));
+        assert!(b.starts_with("alc-lineworks-") && b.len() == "alc-lineworks-".len() + 32);
+        let mut want = format!(
+            "--{b}\r\nContent-Disposition: form-data; name=\"resourceName\"\r\n\r\n1.png\r\n\
+             --{b}\r\nContent-Disposition: form-data; name=\"Filedata\"; filename=\"1.png\"\r\n\
+             Content-Type: image/png\r\n\r\n"
+        )
+        .into_bytes();
+        want.extend_from_slice(&img.data);
+        want.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+        assert_eq!(multipart_body(&b, &img), want);
+
+        assert_eq!(
+            parse_attachment_response(br#"{"fileId":"f-1","uploadUrl":"https://up.test/1"}"#),
+            Some(("f-1".into(), "https://up.test/1".into()))
+        );
+        for bad in [
+            &br#"{"fileId":"f-1","uploadUrl":"http://up.test/1"}"#[..],
+            br#"{"fileId":"f-1"}"#,
+            b"nope",
+        ] {
+            assert_eq!(parse_attachment_response(bad), None);
+        }
+        assert_eq!(uploaded_file_id(br#"{"fileId":"f-2"}"#), Some("f-2".into()));
+        for none in [&br#"{"fileId":""}"#[..], br#"{"fileId":1}"#, b"{}", b"ok"] {
+            assert_eq!(uploaded_file_id(none), None);
+        }
+    }
+
+    /// トークルームの作成: token (scope bot) → `…/bots/{bot}/channels` に JSON → `channelId`。失敗は段 `channel` の語
+    #[tokio::test]
+    async fn creates_channel() {
+        let pem = pkcs8_pem();
+        let members = vec!["u1".to_owned(), "u2".to_owned()];
+        let e = endpoints();
+        let cache = TokenCache::default();
+        let http = FakeHttp::with(&[
+            ("https://lw.test/token", 200, TOKEN_OK),
+            (
+                "https://lw.test/bots/",
+                201,
+                r#"{"channelId":"ch-new","title":"t"}"#,
+            ),
+        ]);
+        let got = at(&http, &e, &cache)
+            .create_channel(&creds(), &pem, &members, "t")
+            .await;
+        assert_eq!(got, Ok("ch-new".into()));
+        let seen = http.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(form(&seen[0])[4].1, "bot");
+        assert_eq!(seen[1].url, "https://lw.test/bots/bot-1/channels");
+        assert_eq!(seen[1].content_type, "application/json");
+        assert_eq!(seen[1].authorization.as_deref(), Some("Bearer tok-1"));
+        assert_eq!(seen[1].body, channel_create_body(&members, "t"));
+
+        for (routes, want) in [
+            (
+                vec![("https://lw.test/token", 200, TOKEN_OK)],
+                SendError::Transport("channel"),
+            ),
+            (
+                vec![
+                    ("https://lw.test/token", 200, TOKEN_OK),
+                    ("https://lw.test/bots/", 403, r#"{"code":"FORBIDDEN"}"#),
+                ],
+                SendError::WriteStatus("channel", 403, Some("FORBIDDEN".into())),
+            ),
+            (
+                vec![
+                    ("https://lw.test/token", 200, TOKEN_OK),
+                    ("https://lw.test/bots/", 201, "{}"),
+                ],
+                SendError::WriteParse("channel"),
+            ),
+            (vec![], SendError::Transport("token")),
+        ] {
+            let http = FakeHttp::with(&routes);
+            let cache = TokenCache::default();
+            let got = at(&http, &e, &cache)
+                .create_channel(&creds(), &pem, &members, "t")
+                .await;
+            assert_eq!(got, Err(want));
+        }
+    }
+
+    /// 画像のバイト列: 添付の登録 → uploadUrl へ multipart (同じ token) → fileId で送信。アップロードの応答に fileId が
+    /// あればそちら、無ければ登録の fileId。どの段の失敗も段の名前の語 (uploadUrl は語に出さない)
+    #[tokio::test]
+    async fn sends_image_file() {
+        let pem = pkcs8_pem();
+        let e = endpoints();
+        let dest = Destination::User("u1".into());
+        const ATTACH: &str = r#"{"fileId":"f-1","uploadUrl":"https://up.test/secret-path"}"#;
+        for (upload_body, file_id) in [(r#"{"fileId":"f-2"}"#, "f-2"), ("", "f-1")] {
+            let http = FakeHttp::with(&[
+                ("https://lw.test/token", 200, TOKEN_OK),
+                ("https://lw.test/bots/bot-1/attachments", 201, ATTACH),
+                ("https://up.test/", 200, upload_body),
+                ("https://lw.test/bots/", 201, ""),
+            ]);
+            let cache = TokenCache::default();
+            at(&http, &e, &cache)
+                .send_image_file(&creds(), &pem, &dest, &png())
+                .await
+                .unwrap();
+            let seen = http.seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 4, "token 1 回 + 3 段");
+            assert_eq!(seen[1].url, "https://lw.test/bots/bot-1/attachments");
+            assert_eq!(seen[1].content_type, "application/json");
+            assert_eq!(seen[1].body, attachment_body("1.png"));
+            let b = multipart_boundary(&png().data);
+            assert_eq!(seen[2].url, "https://up.test/secret-path");
+            assert_eq!(
+                seen[2].content_type,
+                format!("multipart/form-data; boundary={b}")
+            );
+            assert_eq!(seen[2].body, multipart_body(&b, &png()));
+            assert_eq!(seen[3].url, "https://lw.test/bots/bot-1/users/u1/messages");
+            assert_eq!(seen[3].body, image_file_body(file_id));
+            for r in &seen[1..] {
+                assert_eq!(r.authorization.as_deref(), Some("Bearer tok-1"));
+            }
+        }
+
+        for (routes, want) in [
+            (vec![], SendError::Transport("token")),
+            (
+                vec![("https://lw.test/token", 200, TOKEN_OK)],
+                SendError::Transport("attachment"),
+            ),
+            (
+                vec![
+                    ("https://lw.test/token", 200, TOKEN_OK),
+                    (
+                        "https://lw.test/bots/bot-1/attachments",
+                        400,
+                        r#"{"code":"INVALID_PARAMETER"}"#,
+                    ),
+                ],
+                SendError::WriteStatus("attachment", 400, Some("INVALID_PARAMETER".into())),
+            ),
+            (
+                vec![
+                    ("https://lw.test/token", 200, TOKEN_OK),
+                    (
+                        "https://lw.test/bots/bot-1/attachments",
+                        201,
+                        r#"{"fileId":"f","uploadUrl":"http://up.test/x"}"#,
+                    ),
+                ],
+                SendError::WriteParse("attachment"),
+            ),
+            (
+                vec![
+                    ("https://lw.test/token", 200, TOKEN_OK),
+                    ("https://lw.test/bots/bot-1/attachments", 201, ATTACH),
+                ],
+                SendError::Transport("upload"),
+            ),
+            (
+                vec![
+                    ("https://lw.test/token", 200, TOKEN_OK),
+                    ("https://lw.test/bots/bot-1/attachments", 201, ATTACH),
+                    ("https://up.test/", 500, ""),
+                ],
+                SendError::WriteStatus("upload", 500, None),
+            ),
+            (
+                vec![
+                    ("https://lw.test/token", 200, TOKEN_OK),
+                    ("https://lw.test/bots/bot-1/attachments", 201, ATTACH),
+                    ("https://up.test/", 200, ""),
+                    ("https://lw.test/bots/", 400, r#"{"code":"BAD"}"#),
+                ],
+                SendError::SendStatus(400, Some("BAD".into())),
+            ),
+        ] {
+            let http = FakeHttp::with(&routes);
+            let cache = TokenCache::default();
+            let got = at(&http, &e, &cache)
+                .send_image_file(&creds(), &pem, &dest, &png())
+                .await;
+            assert_eq!(got, Err(want.clone()));
+            assert!(!want.to_string().contains("up.test"));
+            assert!(!want.is_forbidden());
+        }
     }
 }

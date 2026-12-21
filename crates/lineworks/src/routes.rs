@@ -1,4 +1,4 @@
-//! 口は 7 つ (7 つ目の本番デプロイの確認 `GET /api/lineworks/deploy-check` は [`crate::deploy_check`])。どれも認証は持たない (入口は auth-worker からの Service Binding だけ。wrangler.toml と scripts/check-exposure.sh)。
+//! 口は 8 つ (8 つ目の本番デプロイの確認 `GET /api/lineworks/deploy-check` は [`crate::deploy_check`])。どれも認証は持たない (入口は auth-worker からの Service Binding だけ。wrangler.toml と scripts/check-exposure.sh)。
 //!
 //! ## `POST /api/internal/lineworks/send` (rust-alc-api の `alc-notify::lineworks_channels::send_text_internal` と同じ契約)
 //!
@@ -23,12 +23,26 @@
 //! alc-internal-proxy には出さない)。
 //! - tenant は `X-Tenant-ID` (token の口と同じ layer。無い・UUID でない → 401)
 //! - body: `{"bot_config_id": "<bot_configs.id>"?, "to": {"user_id": "…"} | {"channel_id": "…"},
-//!   "content": {"type": "text", "text": "…"} | {"type": "image", "original_url": "https://…", "preview_url": "https://…"}}`。
+//!   "content": {"type": "text", "text": "…"} | {"type": "image", "original_url": "https://…", "preview_url": "https://…"}
+//!            | {"type": "image_data", "content_type": "image/png" | "image/jpeg" | "image/webp" | "image/gif", "data_base64": "…", "file_name": "1.png"}}`。
 //!   `to` の id は LINE WORKS 側の id (lineworks_channels の行 id ではない)。読めない body は axum の `Json` の既定の拒否
+//! - `image_data` は LINE WORKS へ添付として上げてから送る (公開の URL を作らない。Refs ippoan/alc-app#1182)。デコード後
+//!   [`IMAGE_DATA_LIMIT`] まで (超えたら 400 `image_too_large`)。base64 が読めない・`file_name` が空か 100 文字超か
+//!   `" \ /`・制御文字を含む → 400 `image_data_invalid`
 //! - bot: `bot_config_id` があればその tenant のその行 (provider・enabled は見ない。送信の口の channel 宛と同じ)、
 //!   無ければ tenant の有効な LINE WORKS の bot のうち名前の順で最初 (rust の trouble・notify の `resolve_lineworks_config` と同じ)。
 //!   どちらも無ければ 404 `bot_config_not_found` (別 tenant の id も RLS と `WHERE tenant_id` で見えず 404)
 //! - 応答: 成功は 204 (本文なし)。失敗の語は送信の口と同じ (502 の `message` は status と LINE WORKS のエラーの code まで)
+//!
+//! ## `POST /api/internal/lineworks/channels` (Refs ippoan/alc-app#1182)
+//!
+//! bot がトークルーム (グループ) を作る (`POST …/bots/{bot_id}/channels`、scope `bot`)。alc-notify が不具合の報告の
+//! 「alc報告 <報告者名>」グループを作るときに呼ぶ (Service Binding 専用)。
+//! - tenant と bot は messages の口と同じ (`X-Tenant-ID`・`bot_config_id` が無ければ既定の bot・無ければ 404)
+//! - body: `{"bot_config_id": "<bot_configs.id>"?, "members": ["<LINE WORKS の user id>", …], "title": "…"}`。
+//!   members は 1〜100 件で各 id は messages の `to` と同じ検査 (違反は 400 `members_invalid`)、title は 1〜100 文字で
+//!   空白だけ・制御文字を断る (400 `title_invalid`)
+//! - 応答: 200 `{"channel_id": "…", "bot_config_id": "<作るのに使った bot_configs.id>"}` (alc-notify が報告者ごとに保存する)。失敗の語は messages の口と同じ (title・members・token は応答とログに出さない)
 //!
 //! ## `GET /api/internal/lineworks/users[?bot_config_id=]` (Refs ippoan/rust-alc-api#747)
 //!
@@ -75,7 +89,7 @@ use alc_core_wasm::api_error::{bad_request, internal_error_msg, not_found, ApiEr
 use alc_core_wasm::{require_tenant_header, TenantId};
 use alc_worker_crypto::secret::decrypt_secret;
 use alc_worker_db::{kind, PgClient};
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{middleware, Extension, Json, Router};
@@ -85,8 +99,8 @@ use uuid::Uuid;
 
 use crate::activity::{self, ActivityCache, ActivityError, LoginActivityEntry, DEFAULT_DAYS};
 use crate::client::{
-    mobile, Client, Content, Credentials, Destination, Endpoints, Http, LineworksMember, SendError,
-    TokenCache, ALLOWED_SCOPES, AUDIT_SCOPE, DIRECTORY_SCOPE, SEND_SCOPE,
+    mobile, Client, Content, Credentials, Destination, Endpoints, Http, ImageFile, LineworksMember,
+    SendError, TokenCache, ALLOWED_SCOPES, AUDIT_SCOPE, DIRECTORY_SCOPE, SEND_SCOPE,
 };
 use crate::deploy_check::{self, DeployCheck, DEPLOY_CHECK_PATH};
 use crate::pg::{self, BotConfigRow, RecipientRow};
@@ -98,11 +112,20 @@ pub const USERS_PATH: &str = "/api/internal/lineworks/users";
 pub const USERS_BY_PHONE_PATH: &str = "/api/internal/lineworks/users/by-phone";
 pub const LOGIN_ACTIVITY_PATH: &str = "/api/internal/lineworks/login-activity";
 pub const CHANNEL_INFO_PATH: &str = "/api/internal/lineworks/channel-info";
+pub const CHANNELS_PATH: &str = "/api/internal/lineworks/channels";
+
+/// image_data のデコード後の上限 (10 MiB)
+pub const IMAGE_DATA_LIMIT: usize = 10 * 1024 * 1024;
+/// messages の口の body の上限 (axum の `Json` の既定 2 MB では image_data が入らない。10 MiB の base64 ≈ 14 MB + 余裕)
+pub const MESSAGES_BODY_LIMIT: usize = 16 * 1024 * 1024;
+/// トークルームの members の上限・title と file_name の文字数の上限
+pub const CHANNEL_MEMBERS_MAX: usize = 100;
+pub const NAME_MAX_CHARS: usize = 100;
 
 /// Secrets Store の秘密値 (`SSO_ENCRYPTION_KEY`・`LINEWORKS_PRIVATE_KEY`) を引く口 (worker 本体の `src/lib.rs` が見る。
 /// ほかの path では Secrets Store を読まず、[`SendState`] の `sso_key`・`private_key` は `None`)。
 /// `sso_key`・`private_key` を使う口を足したらここにも足す (Bot 設定の保存は暗号化に `sso_key` を使う)
-pub const SECRET_PATHS: [&str; 9] = [
+pub const SECRET_PATHS: [&str; 10] = [
     SEND_PATH,
     DEPLOY_CHECK_PATH,
     TOKEN_PATH,
@@ -111,6 +134,7 @@ pub const SECRET_PATHS: [&str; 9] = [
     USERS_BY_PHONE_PATH,
     LOGIN_ACTIVITY_PATH,
     CHANNEL_INFO_PATH,
+    CHANNELS_PATH,
     crate::bot_admin::BOT_CONFIGS_PATH,
 ];
 
@@ -141,11 +165,15 @@ pub struct SendState {
 pub fn router() -> Router<SendState> {
     let tenant = Router::new()
         .route(TOKEN_PATH, post(issue_token))
-        .route(MESSAGES_PATH, post(send_message))
+        .route(
+            MESSAGES_PATH,
+            post(send_message).layer(DefaultBodyLimit::max(MESSAGES_BODY_LIMIT)),
+        )
         .route(USERS_PATH, get(list_users))
         .route(USERS_BY_PHONE_PATH, post(users_by_phone))
         .route(LOGIN_ACTIVITY_PATH, get(login_activity))
         .route(CHANNEL_INFO_PATH, get(channel_info))
+        .route(CHANNELS_PATH, post(create_channel))
         .route_layer(middleware::from_fn(require_tenant_header));
     Router::new()
         .route(SEND_PATH, post(send_text))
@@ -262,6 +290,14 @@ pub struct ChannelInfoQuery {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ChannelsBody {
+    #[serde(default)]
+    pub bot_config_id: Option<Uuid>,
+    pub members: Vec<String>,
+    pub title: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct LoginActivityQuery {
     #[serde(default = "default_days")]
     pub days: i64,
@@ -290,7 +326,7 @@ pub enum To {
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MessageContent {
     Text {
         text: String,
@@ -299,28 +335,144 @@ pub enum MessageContent {
         original_url: String,
         preview_url: String,
     },
+    ImageData {
+        content_type: ImageType,
+        data_base64: String,
+        file_name: String,
+    },
 }
 
-/// LINE WORKS の id は URL の path にそのまま入れるので、空と path を崩す文字 (`/ ? # %`・空白・制御文字) を断る
+/// image_data の形式 (ほかは読めない body)
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub enum ImageType {
+    #[serde(rename = "image/png")]
+    Png,
+    #[serde(rename = "image/jpeg")]
+    Jpeg,
+    #[serde(rename = "image/webp")]
+    Webp,
+    #[serde(rename = "image/gif")]
+    Gif,
+}
+
+impl ImageType {
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/webp",
+            Self::Gif => "image/gif",
+        }
+    }
+}
+
+/// 送る中身 (URL・text はそのまま、画像のバイト列はデコード済み)
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outgoing<'a> {
+    Content(Content<'a>),
+    ImageFile(ImageFile),
+}
+
+/// LINE WORKS の id として path に入れてよいか (空と path を崩す文字 `/ ? # %`・空白・制御文字を断る)
+pub fn valid_id(id: &str) -> bool {
+    let bad = |c: char| matches!(c, '/' | '?' | '#' | '%') || c.is_whitespace() || c.is_control();
+    !id.is_empty() && !id.chars().any(bad)
+}
+
+/// LINE WORKS の id は URL の path にそのまま入れるので、[`valid_id`] でない id を断る
 pub fn destination(to: To) -> Result<Destination, ApiError> {
     let (id, dest): (String, fn(String) -> Destination) = match to {
         To::User { user_id } => (user_id, Destination::User),
         To::Channel { channel_id } => (channel_id, Destination::Channel),
     };
-    let bad = |c: char| matches!(c, '/' | '?' | '#' | '%') || c.is_whitespace() || c.is_control();
-    if id.is_empty() || id.chars().any(bad) {
+    if !valid_id(&id) {
         return Err(bad_request("target_invalid", "to has an invalid id"));
     }
     Ok(dest(id))
 }
 
-/// 中身の検証 (text は空白だけを断る。画像の URL は https だけ)
-pub fn content(c: &MessageContent) -> Result<Content<'_>, ApiError> {
+/// トークルームの作成の入力 (members は 1〜100 件で各 id が [`valid_id`]。title は 1〜100 文字・空白だけと制御文字を断る)
+pub fn check_channel(members: &[String], title: &str) -> Result<(), ApiError> {
+    if members.is_empty()
+        || members.len() > CHANNEL_MEMBERS_MAX
+        || !members.iter().all(|m| valid_id(m))
+    {
+        return Err(bad_request(
+            "members_invalid",
+            "members must be 1 to 100 valid user ids",
+        ));
+    }
+    if title.trim().is_empty()
+        || title.chars().count() > NAME_MAX_CHARS
+        || title.chars().any(char::is_control)
+    {
+        return Err(bad_request(
+            "title_invalid",
+            "title must be 1 to 100 characters without control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn image_data_invalid() -> ApiError {
+    bad_request("image_data_invalid", "data_base64 or file_name is invalid")
+}
+
+fn image_too_large() -> ApiError {
+    bad_request("image_too_large", "image is larger than 10 MiB")
+}
+
+/// image_data のデコードと検証 (デコード後 [`IMAGE_DATA_LIMIT`] まで。`file_name` は multipart のヘッダーに入れるので
+/// 空・100 文字超・`" \ /`・制御文字を断る)
+pub fn image_file(
+    content_type: ImageType,
+    data_base64: &str,
+    file_name: &str,
+) -> Result<ImageFile, ApiError> {
+    use base64::Engine;
+    let bad_name = |c: char| matches!(c, '"' | '\\' | '/') || c.is_control();
+    if file_name.trim().is_empty()
+        || file_name.chars().count() > NAME_MAX_CHARS
+        || file_name.chars().any(bad_name)
+    {
+        return Err(image_data_invalid());
+    }
+    // デコードする前に長さで大きすぎるものを断る (base64 は 3 バイトを 4 文字に)
+    if data_base64.len() > IMAGE_DATA_LIMIT / 3 * 4 + 4 {
+        return Err(image_too_large());
+    }
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(data_base64)
+        .map_err(|_| image_data_invalid())?;
+    if data.is_empty() {
+        return Err(image_data_invalid());
+    }
+    if data.len() > IMAGE_DATA_LIMIT {
+        return Err(image_too_large());
+    }
+    Ok(ImageFile {
+        file_name: file_name.to_owned(),
+        content_type: content_type.mime(),
+        data,
+    })
+}
+
+/// 中身の検証 (text は空白だけを断る。画像の URL は https だけ。画像のバイト列は [`image_file`])
+pub fn content(c: &MessageContent) -> Result<Outgoing<'_>, ApiError> {
     match c {
         MessageContent::Text { text } => {
             check_text(text)?;
-            Ok(Content::Text(text))
+            Ok(Outgoing::Content(Content::Text(text)))
         }
+        MessageContent::ImageData {
+            content_type,
+            data_base64,
+            file_name,
+        } => Ok(Outgoing::ImageFile(image_file(
+            *content_type,
+            data_base64,
+            file_name,
+        )?)),
         MessageContent::Image {
             original_url,
             preview_url,
@@ -332,10 +484,10 @@ pub fn content(c: &MessageContent) -> Result<Content<'_>, ApiError> {
                     "original_url and preview_url must be https URLs",
                 ));
             }
-            Ok(Content::Image {
+            Ok(Outgoing::Content(Content::Image {
                 original_url,
                 preview_url,
-            })
+            }))
         }
     }
 }
@@ -486,13 +638,19 @@ impl SendState {
         &self,
         row: BotConfigRow,
         dest: Destination,
-        content: Content<'_>,
+        content: Outgoing<'_>,
     ) -> Result<(), ApiError> {
         let (creds, private_key) = self.credentials(row)?;
-        self.client()
-            .send(&creds, &private_key, &dest, content)
-            .await
-            .map_err(|e| self.upstream(e))
+        let client = self.client();
+        match content {
+            Outgoing::Content(c) => client.send(&creds, &private_key, &dest, c).await,
+            Outgoing::ImageFile(image) => {
+                client
+                    .send_image_file(&creds, &private_key, &dest, &image)
+                    .await
+            }
+        }
+        .map_err(|e| self.upstream(e))
     }
 }
 
@@ -544,7 +702,9 @@ async fn send_text(
         }
     };
     let bot = bot.ok_or_else(|| internal_error_msg("bot_config_not_found"))?;
-    state.deliver(bot, dest, Content::Text(&body.text)).await?;
+    state
+        .deliver(bot, dest, Outgoing::Content(Content::Text(&body.text)))
+        .await?;
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
@@ -558,6 +718,25 @@ async fn send_message(
     let bot = state.tenant_bot(tenant_id, body.bot_config_id).await?;
     state.deliver(bot, dest, content).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn create_channel(
+    State(state): State<SendState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    Json(body): Json<ChannelsBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    check_channel(&body.members, &body.title)?;
+    let bot = state.tenant_bot(tenant_id, body.bot_config_id).await?;
+    let bot_config_id = bot.id;
+    let (creds, private_key) = state.credentials(bot)?;
+    let channel_id = state
+        .client()
+        .create_channel(&creds, &private_key, &body.members, &body.title)
+        .await
+        .map_err(|e| state.upstream(e))?;
+    Ok(Json(
+        serde_json::json!({ "channel_id": channel_id, "bot_config_id": bot_config_id }),
+    ))
 }
 
 async fn list_users(
@@ -859,7 +1038,10 @@ mod tests {
     #[test]
     fn contents() {
         let text = MessageContent::Text { text: "hi".into() };
-        assert_eq!(content(&text).unwrap(), Content::Text("hi"));
+        assert_eq!(
+            content(&text).unwrap(),
+            Outgoing::Content(Content::Text("hi"))
+        );
         let blank = MessageContent::Text { text: " ".into() };
         assert_eq!(
             err(content(&blank).unwrap_err()),
@@ -874,10 +1056,10 @@ mod tests {
         };
         assert_eq!(
             content(&image("https://a/1", "https://a/2")).unwrap(),
-            Content::Image {
+            Outgoing::Content(Content::Image {
                 original_url: "https://a/1",
                 preview_url: "https://a/2"
-            }
+            })
         );
         for (o, p) in [
             ("http://a/1", "https://a/2"),
@@ -983,5 +1165,131 @@ mod tests {
                 serde_json::json!({"error": "upstream_error", "message": "Send failed: HTTP 500"})
             )
         );
+    }
+
+    /// トークルームの作成の口: 秘密値を引く口に入っていること (無いと private_key が None で 500)・members と title の検査
+    #[test]
+    fn channels_input() {
+        assert!(SECRET_PATHS.contains(&CHANNELS_PATH));
+        let ids = |n: usize| (0..n).map(|i| format!("u{i}")).collect::<Vec<_>>();
+        assert!(check_channel(&ids(1), "alc報告 山田").is_ok());
+        assert!(check_channel(&ids(100), &"あ".repeat(100)).is_ok());
+        let members_invalid = (
+            400,
+            serde_json::json!({"error": "members_invalid", "message": "members must be 1 to 100 valid user ids"}),
+        );
+        for bad in [
+            ids(0),
+            ids(101),
+            vec!["u1".into(), "a/b".into()],
+            vec!["".into()],
+            vec!["a b".into()],
+        ] {
+            assert_eq!(err(check_channel(&bad, "t").unwrap_err()), members_invalid);
+        }
+        let title_invalid = (
+            400,
+            serde_json::json!({"error": "title_invalid", "message": "title must be 1 to 100 characters without control characters"}),
+        );
+        for bad in ["", "  ", "a\nb", "a\u{7}", &"あ".repeat(101)] {
+            assert_eq!(err(check_channel(&ids(1), bad).unwrap_err()), title_invalid);
+        }
+        assert!(valid_id("u@example") && !valid_id("a%2F") && !valid_id("a?b"));
+        let b: ChannelsBody =
+            serde_json::from_value(serde_json::json!({"members": ["u1"], "title": "t"})).unwrap();
+        assert_eq!(
+            (b.bot_config_id, b.members, b.title),
+            (None, vec!["u1".to_owned()], "t".to_owned())
+        );
+        assert!(serde_json::from_value::<ChannelsBody>(serde_json::json!({"title": "t"})).is_err());
+    }
+
+    /// image_data: 3 つの形式・base64 のデコード・file_name の検査・10 MiB の上限 (デコードの前と後)
+    #[test]
+    fn image_data_input() {
+        use base64::Engine;
+        let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        for (t, mime) in [
+            (ImageType::Png, "image/png"),
+            (ImageType::Jpeg, "image/jpeg"),
+            (ImageType::Webp, "image/webp"),
+            (ImageType::Gif, "image/gif"),
+        ] {
+            assert_eq!(
+                image_file(t, &enc(b"\x89PNG"), "1.png").unwrap(),
+                ImageFile {
+                    file_name: "1.png".into(),
+                    content_type: mime,
+                    data: b"\x89PNG".to_vec()
+                }
+            );
+        }
+        let invalid = (
+            400,
+            serde_json::json!({"error": "image_data_invalid", "message": "data_base64 or file_name is invalid"}),
+        );
+        let long_name = "a".repeat(101);
+        for (data, name) in [
+            ("@@@".to_owned(), "1.png"),
+            (String::new(), "1.png"),
+            (enc(b"x"), ""),
+            (enc(b"x"), " "),
+            (enc(b"x"), "a\"b.png"),
+            (enc(b"x"), "a\\b.png"),
+            (enc(b"x"), "a/b.png"),
+            (enc(b"x"), "a\r\nb.png"),
+            (enc(b"x"), long_name.as_str()),
+        ] {
+            assert_eq!(
+                err(image_file(ImageType::Png, &data, name).unwrap_err()),
+                invalid
+            );
+        }
+        let too_large = (
+            400,
+            serde_json::json!({"error": "image_too_large", "message": "image is larger than 10 MiB"}),
+        );
+        // ちょうど 10 MiB は通る。1 バイト超えるとデコードの後で、ずっと大きいとデコードの前に断る
+        assert_eq!(
+            image_file(ImageType::Png, &enc(&vec![1; IMAGE_DATA_LIMIT]), "1.png")
+                .unwrap()
+                .data
+                .len(),
+            IMAGE_DATA_LIMIT
+        );
+        for data in [
+            enc(&vec![1; IMAGE_DATA_LIMIT + 1]),
+            "A".repeat(IMAGE_DATA_LIMIT / 3 * 4 + 8),
+        ] {
+            assert_eq!(
+                err(image_file(ImageType::Png, &data, "1.png").unwrap_err()),
+                too_large
+            );
+        }
+        // content と body の形
+        let c: MessageContent = serde_json::from_value(serde_json::json!({
+            "type": "image_data", "content_type": "image/jpeg", "data_base64": enc(b"j"), "file_name": "2.jpg"
+        }))
+        .unwrap();
+        assert_eq!(
+            content(&c).unwrap(),
+            Outgoing::ImageFile(ImageFile {
+                file_name: "2.jpg".into(),
+                content_type: "image/jpeg",
+                data: b"j".to_vec()
+            })
+        );
+        let bad = MessageContent::ImageData {
+            content_type: ImageType::Png,
+            data_base64: "!".into(),
+            file_name: "1.png".into(),
+        };
+        assert_eq!(err(content(&bad).unwrap_err()), invalid);
+        for bad in [
+            serde_json::json!({"type": "image_data", "content_type": "image/bmp", "data_base64": "eA==", "file_name": "1.bmp"}),
+            serde_json::json!({"type": "image_data", "content_type": "image/png", "data_base64": "eA=="}),
+        ] {
+            assert!(serde_json::from_value::<MessageContent>(bad).is_err());
+        }
     }
 }

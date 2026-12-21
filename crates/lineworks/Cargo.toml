@@ -15,6 +15,8 @@ alc-core-wasm = { workspace = true }
 alc-worker-crypto = { workspace = true }
 alc-worker-db = { workspace = true }
 axum = { version = "0.8", default-features = false, features = ["json", "query"] }
+# messages の口の image_data (画像のバイト列) の base64。pure Rust
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 # 監査ログ・掲示板の日時 (時計は使わない。「今」は呼び手から渡す)・Bot 設定の created_at / updated_at
 chrono = { version = "0.4", default-features = false, features = ["alloc", "std", "serde"] }
 # 監査ログの CSV (rust-alc-api の parse_login_audit_csv と同じ読み方)。pure Rust

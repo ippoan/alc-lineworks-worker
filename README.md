@@ -65,9 +65,13 @@ auth-worker の alc-internal-proxy の allowlist には載せない。
   { "bot_config_id": "<bot_configs.id>"?,
     "to": { "user_id": "<LINE WORKS の user id>" } | { "channel_id": "<LINE WORKS の channel id>" },
     "content": { "type": "text", "text": "…" }
-             | { "type": "image", "original_url": "https://…", "preview_url": "https://…" } }
+             | { "type": "image", "original_url": "https://…", "preview_url": "https://…" }
+             | { "type": "image_data", "content_type": "image/png" | "image/jpeg" | "image/webp" | "image/gif", "data_base64": "…", "file_name": "1.png" } }
   ```
-  `channel_id` は LINE WORKS 側の id (lineworks_channels の行 id ではない)。画像は URL 渡し (`originalContentUrl` / `previewImageUrl`)
+  `channel_id` は LINE WORKS 側の id (lineworks_channels の行 id ではない)。`image` は URL 渡し (`originalContentUrl` / `previewImageUrl`)。
+  `image_data` は公開の URL を作らずに LINE WORKS へ直接上げる (Refs ippoan/alc-app#1182。画面の写しに氏名が映るため): `POST …/bots/{bot_id}/attachments`
+  に `{"fileName"}` → 応答の `uploadUrl` へ multipart/form-data (`resourceName`・`Filedata`。同じ token) → `{"content":{"type":"image","fileId"}}` を送る
+  (アップロードの応答に `fileId` があればそちら)。**`uploadUrl` は応答・ログに出さない**。デコード後 10 MiB まで (この口だけ body の上限を 16 MiB に上げてある)
 - bot の選び方: `bot_config_id` があればその行 (provider・enabled は見ない)、無ければ tenant の `provider = 'lineworks'` かつ有効な bot の
   うち `name` の順で最初 (rust の alc-trouble・alc-notify の `resolve_lineworks_config` と同じ。送信の口の recipient 宛とも同じ)
 
@@ -75,10 +79,28 @@ auth-worker の alc-internal-proxy の allowlist には載せない。
 |---|---|---|
 | 204 | なし | 送れた |
 | 400 | `{"error":"text_required",…}` / `{"error":"target_invalid",…}` / `{"error":"image_url_invalid",…}` | text が空白だけ / id が空か `/ ? # %`・空白を含む / 画像の URL が https でない |
+| 400 | `{"error":"image_data_invalid",…}` / `{"error":"image_too_large",…}` | base64 が読めない・空、`file_name` が空・100 文字超・`" \ /`・制御文字を含む / デコード後 10 MiB 超 |
 | 401 | — | `X-Tenant-ID` が無い・UUID でない |
 | 404 | `{"error":"bot_config_not_found"}` | 指定の bot がその tenant に無い (別 tenant の id も) / 既定の bot が無い |
 | 400・415・422 | axum の既定 | body が読めない (`to` に両方のキー・未知の `content.type` 等) |
 | 500・502 | 送信の口と同じ | DB・鍵 (`get_bot_config_failed`・`list_bot_configs_failed` ほか) / LINE WORKS の失敗 (本文は載せない) |
+
+### `POST /api/internal/lineworks/channels`
+
+bot がトークルーム (グループ) を作る (Refs ippoan/alc-app#1182。alc-notify が不具合の報告の「alc報告 <報告者名>」グループを作るのに Service Binding で呼ぶ。
+alc-internal-proxy には載せない)。tenant と bot の選び方は messages の口と同じ。
+
+- body: `{"bot_config_id": "<bot_configs.id>"?, "members": ["<LINE WORKS の user id>", …], "title": "…"}`
+- `POST https://www.worksapis.com/v1.0/bots/{bot_id}/channels` に `{"members": […], "title": "…"}` (scope `bot`)。応答の `channelId` を返す
+- 200: `{"channel_id": "…", "bot_config_id": "<作るのに使った bot_configs.id>"}` (呼び手が報告者ごとに保存して、後の送信で同じ bot を指定する)
+
+| status | 本文 | いつ |
+|---|---|---|
+| 200 | 上 | 作れた |
+| 400 | `{"error":"members_invalid",…}` / `{"error":"title_invalid",…}` | members が 0 件・100 件超・id が messages の `to` と同じ検査に通らない / title が空白だけ・100 文字超・制御文字を含む |
+| 400・415・422 | axum の既定 | body が読めない |
+| 401 / 404 / 500 | messages の口と同じ | `X-Tenant-ID` / bot が無い / DB・鍵 |
+| 502 | `{"error":"upstream_error","message":"Write channel failed: HTTP 403 (FORBIDDEN)"}` など | LINE WORKS の失敗 (本文・title・members は載せない) |
 
 ### `GET /api/internal/lineworks/users[?bot_config_id=]`
 

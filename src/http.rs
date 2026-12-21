@@ -10,6 +10,7 @@
 use futures_util::future::BoxFuture;
 use lineworks::client::{Http, HttpError, HttpRequest, HttpResponse};
 use wasm_bindgen::JsValue;
+use worker::js_sys::Uint8Array;
 use worker::send::SendFuture;
 use worker::{Fetch, Headers, Method, Request, RequestInit, RequestRedirect};
 
@@ -25,7 +26,7 @@ impl Http for WorkerHttp {
         Box::pin(SendFuture::new(async move {
             let headers = Headers::new();
             headers
-                .set("Content-Type", req.content_type)
+                .set("Content-Type", &req.content_type)
                 .map_err(|_| HttpError)?;
             if let Some(auth) = &req.authorization {
                 headers.set("Authorization", auth).map_err(|_| HttpError)?;
@@ -94,7 +95,7 @@ impl Http for WorkerHttp {
     }
 }
 
-/// 本文 (form と JSON。どちらも UTF-8 の文字列)
+/// 本文 (form・JSON・multipart の画像)。バイト列のまま渡す (画像を文字列にすると崩れる)
 fn body_value(body: &[u8]) -> JsValue {
-    JsValue::from_str(&String::from_utf8_lossy(body))
+    Uint8Array::from(body).into()
 }
