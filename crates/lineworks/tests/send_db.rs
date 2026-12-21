@@ -2579,7 +2579,7 @@ async fn messages_image_data() {
 }
 
 /// image_data の誤り: base64 が読めない・file_name が崩れている (400 image_data_invalid)・10 MiB 超 (400 image_too_large)・
-/// 形式が png / jpeg / webp でない (422)。どれも LINE WORKS を呼ばない。アップロードの失敗は 502 で uploadUrl をログに出さない
+/// 形式が png / jpeg / webp / gif でない (422)。どれも LINE WORKS を呼ばない。アップロードの失敗は 502 で uploadUrl をログに出さない
 #[tokio::test]
 async fn messages_image_data_errors() {
     use base64::Engine;
@@ -2603,6 +2603,7 @@ async fn messages_image_data_errors() {
             "image_data_invalid",
         ),
         (body("image/webp", enc(b"x"), ""), "image_data_invalid"),
+        (body("image/gif", "!".into(), "1.gif"), "image_data_invalid"),
         (
             body("image/jpeg", enc(&vec![0; 10 * 1024 * 1024 + 1]), "1.jpg"),
             "image_too_large",
@@ -2615,7 +2616,7 @@ async fn messages_image_data_errors() {
         );
     }
     assert_eq!(
-        messages(&app, Some(&tid), body("image/gif", enc(b"x"), "1.gif"))
+        messages(&app, Some(&tid), body("image/bmp", enc(b"x"), "1.bmp"))
             .await
             .status,
         422

@@ -131,7 +131,7 @@ pub enum Destination {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageFile {
     pub file_name: String,
-    /// `image/png`・`image/jpeg`・`image/webp`
+    /// `image/png`・`image/jpeg`・`image/webp`・`image/gif`
     pub content_type: &'static str,
     pub data: Vec<u8>,
 }

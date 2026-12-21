@@ -66,7 +66,7 @@ auth-worker の alc-internal-proxy の allowlist には載せない。
     "to": { "user_id": "<LINE WORKS の user id>" } | { "channel_id": "<LINE WORKS の channel id>" },
     "content": { "type": "text", "text": "…" }
              | { "type": "image", "original_url": "https://…", "preview_url": "https://…" }
-             | { "type": "image_data", "content_type": "image/png" | "image/jpeg" | "image/webp", "data_base64": "…", "file_name": "1.png" } }
+             | { "type": "image_data", "content_type": "image/png" | "image/jpeg" | "image/webp" | "image/gif", "data_base64": "…", "file_name": "1.png" } }
   ```
   `channel_id` は LINE WORKS 側の id (lineworks_channels の行 id ではない)。`image` は URL 渡し (`originalContentUrl` / `previewImageUrl`)。
   `image_data` は公開の URL を作らずに LINE WORKS へ直接上げる (Refs ippoan/alc-app#1182。画面の写しに氏名が映るため): `POST …/bots/{bot_id}/attachments`

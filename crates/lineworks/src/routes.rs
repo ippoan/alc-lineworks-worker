@@ -24,7 +24,7 @@
 //! - tenant は `X-Tenant-ID` (token の口と同じ layer。無い・UUID でない → 401)
 //! - body: `{"bot_config_id": "<bot_configs.id>"?, "to": {"user_id": "…"} | {"channel_id": "…"},
 //!   "content": {"type": "text", "text": "…"} | {"type": "image", "original_url": "https://…", "preview_url": "https://…"}
-//!            | {"type": "image_data", "content_type": "image/png" | "image/jpeg" | "image/webp", "data_base64": "…", "file_name": "1.png"}}`。
+//!            | {"type": "image_data", "content_type": "image/png" | "image/jpeg" | "image/webp" | "image/gif", "data_base64": "…", "file_name": "1.png"}}`。
 //!   `to` の id は LINE WORKS 側の id (lineworks_channels の行 id ではない)。読めない body は axum の `Json` の既定の拒否
 //! - `image_data` は LINE WORKS へ添付として上げてから送る (公開の URL を作らない。Refs ippoan/alc-app#1182)。デコード後
 //!   [`IMAGE_DATA_LIMIT`] まで (超えたら 400 `image_too_large`)。base64 が読めない・`file_name` が空か 100 文字超か
@@ -351,6 +351,8 @@ pub enum ImageType {
     Jpeg,
     #[serde(rename = "image/webp")]
     Webp,
+    #[serde(rename = "image/gif")]
+    Gif,
 }
 
 impl ImageType {
@@ -359,6 +361,7 @@ impl ImageType {
             Self::Png => "image/png",
             Self::Jpeg => "image/jpeg",
             Self::Webp => "image/webp",
+            Self::Gif => "image/gif",
         }
     }
 }
@@ -1210,6 +1213,7 @@ mod tests {
             (ImageType::Png, "image/png"),
             (ImageType::Jpeg, "image/jpeg"),
             (ImageType::Webp, "image/webp"),
+            (ImageType::Gif, "image/gif"),
         ] {
             assert_eq!(
                 image_file(t, &enc(b"\x89PNG"), "1.png").unwrap(),
@@ -1283,7 +1287,7 @@ mod tests {
         };
         assert_eq!(err(content(&bad).unwrap_err()), invalid);
         for bad in [
-            serde_json::json!({"type": "image_data", "content_type": "image/gif", "data_base64": "eA==", "file_name": "1.gif"}),
+            serde_json::json!({"type": "image_data", "content_type": "image/bmp", "data_base64": "eA==", "file_name": "1.bmp"}),
             serde_json::json!({"type": "image_data", "content_type": "image/png", "data_base64": "eA=="}),
         ] {
             assert!(serde_json::from_value::<MessageContent>(bad).is_err());
