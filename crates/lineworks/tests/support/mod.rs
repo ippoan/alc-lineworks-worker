@@ -23,11 +23,11 @@ use futures_util::future::BoxFuture;
 use futures_util::lock::Mutex;
 use lineworks::activity::ActivityCache;
 use lineworks::client::{Endpoints, Http, HttpError, HttpRequest, HttpResponse, TokenCache};
-pub use lineworks::CHANNEL_INFO_PATH;
 use lineworks::{
     router, DeployCheck, SendState, SentRecord, DEPLOY_CHECK_PATH, LOGIN_ACTIVITY_PATH,
     MESSAGES_PATH, SEND_PATH, TOKEN_PATH, USERS_BY_PHONE_PATH, USERS_PATH,
 };
+pub use lineworks::{CHANNELS_PATH, CHANNEL_INFO_PATH};
 use rsa::pkcs8::{EncodePrivateKey, LineEnding};
 use rsa::RsaPrivateKey;
 use tokio::sync::OnceCell;
@@ -328,6 +328,8 @@ pub struct FakeLineworks {
     pub send_body: String,
     /// true なら届かない
     pub unreachable: bool,
+    /// token 以外の POST の応答 (URL の頭, status, 本文)。上から順に見て、無ければ `send_status`・`send_body`
+    pub posts: Vec<(String, u16, String)>,
     pub seen: StdMutex<Vec<HttpRequest>>,
     /// GET の応答 (URL の頭, status, 本文, Location)。上から順に見て、無ければ届かない
     pub gets: Vec<(String, u16, Vec<u8>, Option<String>)>,
@@ -336,6 +338,11 @@ pub struct FakeLineworks {
 }
 
 impl FakeLineworks {
+    pub fn on_post(mut self, url: &str, status: u16, body: &str) -> Self {
+        self.posts.push((url.to_owned(), status, body.to_owned()));
+        self
+    }
+
     pub fn on_get(mut self, url: &str, status: u16, body: &str, location: Option<&str>) -> Self {
         self.gets.push((
             url.to_owned(),
@@ -382,6 +389,7 @@ impl Default for FakeLineworks {
             send_status: 201,
             send_body: String::new(),
             unreachable: false,
+            posts: Vec::new(),
             seen: StdMutex::default(),
             gets: Vec::new(),
             seen_gets: StdMutex::default(),
@@ -399,6 +407,11 @@ impl Http for FakeLineworks {
     fn post(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, HttpError>> {
         Box::pin(async move {
             let token = req.url == TOKEN_URL;
+            let hit = self
+                .posts
+                .iter()
+                .find(|(u, _, _)| req.url.starts_with(u))
+                .map(|(_, s, b)| (*s, b.clone()));
             self.seen.lock().unwrap().push(req);
             if self.unreachable {
                 return Err(HttpError);
@@ -410,9 +423,11 @@ impl Http for FakeLineworks {
                     location: None,
                 }
             } else {
+                let (status, body) =
+                    hit.unwrap_or_else(|| (self.send_status, self.send_body.clone()));
                 HttpResponse {
-                    status: self.send_status,
-                    body: self.send_body.clone().into_bytes(),
+                    status,
+                    body: body.into_bytes(),
                     location: None,
                 }
             })
@@ -594,6 +609,12 @@ pub async fn messages(app: &App, tenant: Option<&str>, body: serde_json::Value) 
         serde_json::to_vec(&body).unwrap(),
     )
     .await
+}
+
+/// トークルームの作成の口を打つ (`tenant` が在れば `X-Tenant-ID` を付ける)
+pub async fn channels(app: &App, tenant: Option<&str>, body: serde_json::Value) -> Got {
+    let body = serde_json::to_vec(&body).unwrap();
+    call_with(app, "POST", CHANNELS_PATH, tenant, body).await
 }
 
 /// token の口を `tenant` のヘッダー付きで打つ

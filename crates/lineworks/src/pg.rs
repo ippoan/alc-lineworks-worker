@@ -24,18 +24,18 @@ pub mod sql {
 
     /// channel 宛: channel 行が指す bot の設定 (rust の `get_config_with_secrets` と同じく provider・enabled は見ない)
     pub const BOT_CONFIG_BY_ID: &str =
-        "SELECT client_id, client_secret_encrypted, service_account, bot_id \
+        "SELECT client_id, client_secret_encrypted, service_account, bot_id, id \
          FROM alc_api.bot_configs WHERE tenant_id = $1 AND id = $2";
 
     /// recipient 宛 (bot 指定): 指定の bot が、その tenant の有効な LINE WORKS の bot のときだけ返る
     pub const LINEWORKS_BOT_CONFIG_BY_ID: &str =
-        "SELECT client_id, client_secret_encrypted, service_account, bot_id \
+        "SELECT client_id, client_secret_encrypted, service_account, bot_id, id \
          FROM alc_api.bot_configs WHERE tenant_id = $1 AND id = $2 AND provider = 'lineworks' AND enabled";
 
     /// recipient 宛: tenant の有効な LINE WORKS の bot のうち名前の順で最初の 1 つ
     /// (rust の `pick_lineworks_bot_config_id` = `list_configs` の `ORDER BY name` の最初。同じ名前は id の順)
     pub const BOT_CONFIG_FOR_TENANT: &str =
-        "SELECT client_id, client_secret_encrypted, service_account, bot_id \
+        "SELECT client_id, client_secret_encrypted, service_account, bot_id, id \
          FROM alc_api.bot_configs WHERE tenant_id = $1 AND provider = 'lineworks' AND enabled \
          ORDER BY name, id LIMIT 1";
 }
@@ -62,18 +62,22 @@ pub struct BotConfigRow {
     pub client_secret_encrypted: String,
     pub service_account: String,
     pub bot_id: String,
+    /// `bot_configs.id` (トークルームの作成の口が、作るのに使った bot として返す)
+    pub id: Uuid,
 }
 
-type BotTuple = (String, String, String, String);
+/// TxOutput は 4 つ組までなので、Client ID と暗号文を 1 組にまとめる
+type BotTuple = ((String, String), String, String, Uuid);
 
 fn bot_row(
-    (client_id, client_secret_encrypted, service_account, bot_id): BotTuple,
+    ((client_id, client_secret_encrypted), service_account, bot_id, id): BotTuple,
 ) -> BotConfigRow {
     BotConfigRow {
         client_id,
         client_secret_encrypted,
         service_account,
         bot_id,
+        id,
     }
 }
 
@@ -135,7 +139,7 @@ pub async fn recipient_for_send(
 }
 
 fn bot_tuple(r: &tokio_postgres::Row) -> BotTuple {
-    (r.get(0), r.get(1), r.get(2), r.get(3))
+    ((r.get(0), r.get(1)), r.get(2), r.get(3), r.get(4))
 }
 
 pub async fn bot_config_by_id(

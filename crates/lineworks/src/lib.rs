@@ -3,7 +3,7 @@
 //! 送信の口は rust-alc-api の同じ口と同じ契約で、送信を Cloud Run から Worker へ移す。
 //!
 //! - [`routes`] — 口と入力の検証・応答の語 (tenant 指定で LINE WORKS の id へ直接送る `POST /api/internal/lineworks/messages`、
-//!   組織のメンバーの `GET /api/internal/lineworks/users`、ログイン状況の `GET /api/internal/lineworks/login-activity` も)
+//!   bot がトークルームを作る `POST /api/internal/lineworks/channels`、組織のメンバーの `GET /api/internal/lineworks/users`、ログイン状況の `GET /api/internal/lineworks/login-activity` も)
 //! - [`pg`] — SQL (宛先の行 id → tenant → bot_configs)
 //! - [`jwt`] — Service Account 認証の JWT の claim (Private Key は Secrets Store の 1 か所)
 //!
@@ -22,6 +22,6 @@ pub mod routes;
 
 pub use deploy_check::{DeployCheck, SentRecord, DEPLOY_CHECK_PATH};
 pub use routes::{
-    router, LogSink, Now, SendState, CHANNEL_INFO_PATH, LOGIN_ACTIVITY_PATH, MESSAGES_PATH,
-    SECRET_PATHS, SEND_PATH, TOKEN_PATH, USERS_BY_PHONE_PATH, USERS_PATH,
+    router, LogSink, Now, SendState, CHANNELS_PATH, CHANNEL_INFO_PATH, LOGIN_ACTIVITY_PATH,
+    MESSAGES_PATH, SECRET_PATHS, SEND_PATH, TOKEN_PATH, USERS_BY_PHONE_PATH, USERS_PATH,
 };

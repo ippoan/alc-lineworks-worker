@@ -1,4 +1,4 @@
-//! 6 つの口を、実 DB (`alc_api_rt` で接続) と偽の LINE WORKS で通す。
+//! 口を、実 DB (`alc_api_rt` で接続) と偽の LINE WORKS で通す。
 //! 接続先は `LINEWORKS_TEST_ADMIN_DATABASE_URL` (無ければ失敗する。tests/support)。
 
 mod support;
@@ -2340,4 +2340,310 @@ async fn channel_info_title_and_errors() {
             .status,
         401
     );
+}
+
+// ---- channels (bot がトークルームを作る) と messages の image_data (Refs ippoan/alc-app#1182) ----
+
+/// トークルームの作成: tenant の bot の token (scope `bot`) で `…/bots/{bot_id}/channels` に members と title を送り、
+/// 200 `{"channel_id", "bot_config_id"}` (作るのに使った bot の行 id) を返す。bot_config_id が無ければ既定の bot
+#[tokio::test]
+async fn channels_create() {
+    let t = tenant().await;
+    let first = bot(t, "1-first", "lineworks", true).await;
+    let second = bot(t, "2-second", "lineworks", false).await;
+    let created = r#"{"channelId":"ch-new","title":"x"}"#;
+    let app = app(Opts {
+        http: FakeLineworks::default()
+            .on_post(
+                &format!("{BOTS_URL}{}/channels", first.bot_id),
+                201,
+                created,
+            )
+            .on_post(
+                &format!("{BOTS_URL}{}/channels", second.bot_id),
+                201,
+                created,
+            ),
+        ..Default::default()
+    })
+    .await;
+    let tid = t.to_string();
+    let body = serde_json::json!({"members": ["u1", "u2@example"], "title": "alc報告 報告者"});
+    let got = channels(&app, Some(&tid), body.clone()).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (
+            200,
+            serde_json::json!({"channel_id": "ch-new", "bot_config_id": first.id})
+        )
+    );
+    let mut with_bot = body.clone();
+    with_bot["bot_config_id"] = serde_json::json!(second.id);
+    let got = channels(&app, Some(&tid), with_bot).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (
+            200,
+            serde_json::json!({"channel_id": "ch-new", "bot_config_id": second.id})
+        )
+    );
+
+    assert_eq!(app.http.token_scopes(), ["bot", "bot"]);
+    let seen = app.http.seen.lock().unwrap().clone();
+    let creates: Vec<_> = seen.iter().filter(|r| r.url != TOKEN_URL).collect();
+    assert_eq!(creates.len(), 2);
+    for (req, b) in creates.iter().zip([&first, &second]) {
+        assert_eq!(req.url, format!("{BOTS_URL}{}/channels", b.bot_id));
+        assert_eq!(req.content_type, "application/json");
+        assert_eq!(req.authorization.as_deref(), Some("Bearer tok-1"));
+        let got: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(
+            got,
+            serde_json::json!({"members": ["u1", "u2@example"], "title": "alc報告 報告者"})
+        );
+    }
+    assert!(app.logs.lock().unwrap().is_empty());
+}
+
+/// トークルームの作成の誤り: tenant (401)・bot (404)・入力 (400 / 422。LINE WORKS を呼ばない)・上流 (502。title・members はログに出さない)
+#[tokio::test]
+async fn channels_errors() {
+    let t = tenant().await;
+    let other = tenant().await;
+    let empty = tenant().await;
+    bot(t, "main", "lineworks", true).await;
+    let foreign = bot(other, "foreign", "lineworks", true).await;
+    let app = app(Opts::default()).await;
+    let ok = serde_json::json!({"members": ["u1"], "title": "alc報告 報告者"});
+    let tid = t.to_string();
+
+    for tenant in [None, Some("x")] {
+        assert_eq!(channels(&app, tenant, ok.clone()).await.status, 401);
+    }
+    let mut foreign_body = ok.clone();
+    foreign_body["bot_config_id"] = serde_json::json!(foreign.id);
+    for (tenant, body) in [(t, foreign_body), (empty, ok.clone())] {
+        let got = channels(&app, Some(&tenant.to_string()), body).await;
+        assert_eq!(
+            (got.status, got.json()),
+            (404, serde_json::json!({"error": "bot_config_not_found"}))
+        );
+    }
+    let many: Vec<String> = (0..101).map(|i| format!("u{i}")).collect();
+    for (body, code) in [
+        (
+            serde_json::json!({"members": [], "title": "t"}),
+            "members_invalid",
+        ),
+        (
+            serde_json::json!({"members": many, "title": "t"}),
+            "members_invalid",
+        ),
+        (
+            serde_json::json!({"members": ["a/b"], "title": "t"}),
+            "members_invalid",
+        ),
+        (
+            serde_json::json!({"members": ["u1"], "title": " "}),
+            "title_invalid",
+        ),
+        (
+            serde_json::json!({"members": ["u1"], "title": "a\nb"}),
+            "title_invalid",
+        ),
+        (
+            serde_json::json!({"members": ["u1"], "title": "あ".repeat(101)}),
+            "title_invalid",
+        ),
+    ] {
+        let got = channels(&app, Some(&tid), body).await;
+        assert_eq!(
+            (got.status, got.json()["error"].clone()),
+            (400, serde_json::json!(code))
+        );
+    }
+    for body in [
+        serde_json::json!({"title": "t"}),
+        serde_json::json!({"members": ["u1"]}),
+        serde_json::json!({"members": "u1", "title": "t"}),
+    ] {
+        assert_eq!(channels(&app, Some(&tid), body).await.status, 422);
+    }
+    assert!(app.http.seen.lock().unwrap().is_empty());
+
+    let app = app_with(Opts {
+        http: FakeLineworks {
+            send_status: 403,
+            send_body: r#"{"code":"FORBIDDEN","description":"u1"}"#.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let got = channels(&app, Some(&tid), ok).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (
+            502,
+            serde_json::json!({"error": "upstream_error", "message": "Write channel failed: HTTP 403 (FORBIDDEN)"})
+        )
+    );
+    assert_eq!(
+        *app.logs.lock().unwrap(),
+        ["lineworks-send: Write channel failed: HTTP 403 (FORBIDDEN)"]
+    );
+    assert_logs_clean(&app, &["u1", "報告者", &tid, "secret-main"]);
+}
+
+/// messages の image_data: 添付の登録 (`fileName`) → uploadUrl へ multipart (`resourceName`・`Filedata`) →
+/// `{"type":"image","fileId"}` で送る。3 段とも同じ token。user 宛と channel 宛
+#[tokio::test]
+async fn messages_image_data() {
+    use base64::Engine;
+    let t = tenant().await;
+    let b = bot(t, "main", "lineworks", true).await;
+    let app = app(Opts {
+        http: FakeLineworks::default()
+            .on_post(
+                &format!("{BOTS_URL}{}/attachments", b.bot_id),
+                201,
+                r#"{"fileId":"f-1","uploadUrl":"https://upload.test/u/1"}"#,
+            )
+            .on_post("https://upload.test/", 200, ""),
+        ..Default::default()
+    })
+    .await;
+    let tid = t.to_string();
+    let png = b"\x89PNG\r\n\x1a\n\x00\xffdata";
+    let content = serde_json::json!({
+        "type": "image_data",
+        "content_type": "image/png",
+        "data_base64": base64::engine::general_purpose::STANDARD.encode(png),
+        "file_name": "1.png",
+    });
+    for to in [
+        serde_json::json!({"user_id": "u1"}),
+        serde_json::json!({"channel_id": "ch-1"}),
+    ] {
+        let got = messages(
+            &app,
+            Some(&tid),
+            serde_json::json!({"to": to, "content": content}),
+        )
+        .await;
+        assert_eq!((got.status, got.body.len()), (204, 0));
+    }
+
+    let seen = app.http.seen.lock().unwrap().clone();
+    let steps: Vec<_> = seen.iter().filter(|r| r.url != TOKEN_URL).collect();
+    assert_eq!(seen.len() - steps.len(), 1, "token は 1 回");
+    assert_eq!(steps.len(), 6);
+    for (i, msg_url) in [
+        format!("{BOTS_URL}{}/users/u1/messages", b.bot_id),
+        format!("{BOTS_URL}{}/channels/ch-1/messages", b.bot_id),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (attach, upload, msg) = (steps[i * 3], steps[i * 3 + 1], steps[i * 3 + 2]);
+        assert_eq!(attach.url, format!("{BOTS_URL}{}/attachments", b.bot_id));
+        assert_eq!(attach.content_type, "application/json");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&attach.body).unwrap(),
+            serde_json::json!({"fileName": "1.png"})
+        );
+        assert_eq!(upload.url, "https://upload.test/u/1");
+        let boundary = upload
+            .content_type
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap();
+        let mut want = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"resourceName\"\r\n\r\n1.png\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"Filedata\"; filename=\"1.png\"\r\n\
+             Content-Type: image/png\r\n\r\n"
+        )
+        .into_bytes();
+        want.extend_from_slice(png);
+        want.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        assert_eq!(upload.body, want);
+        assert_eq!(&msg.url, msg_url);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&msg.body).unwrap(),
+            serde_json::json!({"content": {"type": "image", "fileId": "f-1"}})
+        );
+        for r in [attach, upload, msg] {
+            assert_eq!(r.authorization.as_deref(), Some("Bearer tok-1"));
+        }
+    }
+    assert!(app.logs.lock().unwrap().is_empty());
+}
+
+/// image_data の誤り: base64 が読めない・file_name が崩れている (400 image_data_invalid)・10 MiB 超 (400 image_too_large)・
+/// 形式が png / jpeg / webp でない (422)。どれも LINE WORKS を呼ばない。アップロードの失敗は 502 で uploadUrl をログに出さない
+#[tokio::test]
+async fn messages_image_data_errors() {
+    use base64::Engine;
+    let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let t = tenant().await;
+    let b = bot(t, "main", "lineworks", true).await;
+    let app = app(Opts::default()).await;
+    let tid = t.to_string();
+    let body = |ct: &str, data: String, name: &str| {
+        serde_json::json!({"to": {"user_id": "u1"}, "content": {
+            "type": "image_data", "content_type": ct, "data_base64": data, "file_name": name
+        }})
+    };
+    for (req, code) in [
+        (
+            body("image/png", "@@".into(), "1.png"),
+            "image_data_invalid",
+        ),
+        (
+            body("image/png", enc(b"x"), "a\"b.png"),
+            "image_data_invalid",
+        ),
+        (body("image/webp", enc(b"x"), ""), "image_data_invalid"),
+        (
+            body("image/jpeg", enc(&vec![0; 10 * 1024 * 1024 + 1]), "1.jpg"),
+            "image_too_large",
+        ),
+    ] {
+        let got = messages(&app, Some(&tid), req).await;
+        assert_eq!(
+            (got.status, got.json()["error"].clone()),
+            (400, serde_json::json!(code))
+        );
+    }
+    assert_eq!(
+        messages(&app, Some(&tid), body("image/gif", enc(b"x"), "1.gif"))
+            .await
+            .status,
+        422
+    );
+    assert!(app.http.seen.lock().unwrap().is_empty());
+
+    let app = app_with(Opts {
+        http: FakeLineworks::default()
+            .on_post(
+                &format!("{BOTS_URL}{}/attachments", b.bot_id),
+                201,
+                r#"{"fileId":"f-1","uploadUrl":"https://upload.test/secret-path"}"#,
+            )
+            .on_post("https://upload.test/", 500, r#"{"code":"SERVER_ERROR"}"#),
+        ..Default::default()
+    })
+    .await;
+    let got = messages(&app, Some(&tid), body("image/png", enc(b"png"), "1.png")).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (
+            502,
+            serde_json::json!({"error": "upstream_error", "message": "Write upload failed: HTTP 500 (SERVER_ERROR)"})
+        )
+    );
+    assert_eq!(
+        *app.logs.lock().unwrap(),
+        ["lineworks-send: Write upload failed: HTTP 500 (SERVER_ERROR)"]
+    );
+    assert_logs_clean(&app, &["upload.test", "secret-path", "u1", "1.png"]);
 }
