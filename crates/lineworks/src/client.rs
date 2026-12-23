@@ -784,7 +784,8 @@ pub struct LineworksMember {
     pub user_id: String,
     pub user_name: Option<String>,
     pub email: Option<String>,
-    /// 携帯の番号 ([`mobile`] で揃えたもの)。by-phone の口が突き合わせに使うだけで、**応答の JSON には出さない**
+    /// 携帯の番号 ([`mobile`] で揃えたもの)。by-phone の口の突き合わせと、社員アプリの contacts の口が使う。
+    /// **この型の JSON (users の口) には出さない**
     #[serde(skip)]
     pub mobiles: Vec<String>,
 }
