@@ -134,13 +134,14 @@ pub const NAME_MAX_CHARS: usize = 100;
 /// Secrets Store の秘密値 (`SSO_ENCRYPTION_KEY`・`LINEWORKS_PRIVATE_KEY`) を引く口 (worker 本体の `src/lib.rs` が見る。
 /// ほかの path では Secrets Store を読まず、[`SendState`] の `sso_key`・`private_key` は `None`)。
 /// `sso_key`・`private_key` を使う口を足したらここにも足す (Bot 設定の保存は暗号化に `sso_key` を使う)
-pub const SECRET_PATHS: [&str; 10] = [
+pub const SECRET_PATHS: [&str; 11] = [
     SEND_PATH,
     DEPLOY_CHECK_PATH,
     TOKEN_PATH,
     MESSAGES_PATH,
     USERS_PATH,
     USERS_BY_PHONE_PATH,
+    CONTACTS_PATH,
     LOGIN_ACTIVITY_PATH,
     CHANNEL_INFO_PATH,
     CHANNELS_PATH,
@@ -930,6 +931,22 @@ mod tests {
     #[test]
     fn secret_paths_cover_bot_configs() {
         assert!(SECRET_PATHS.contains(&crate::bot_admin::BOT_CONFIGS_PATH));
+        // LINE WORKS を呼ぶ口を足したら、ここの一覧にも載せる (載せ忘れると、試験は通って本番でだけ鍵が無い)
+        let source = include_str!("routes.rs");
+        let tenant =
+            &source[source.find("pub fn router()").unwrap()..source.find(".route_layer(").unwrap()];
+        let routed: Vec<&str> = tenant
+            .split(|c: char| !(c.is_ascii_uppercase() || c == '_'))
+            .filter(|w| w.ends_with("_PATH"))
+            .collect();
+        let list = &source[source.find("pub const SECRET_PATHS").unwrap()..];
+        let list = &list[..list.find("];").unwrap()];
+        assert!(routed.contains(&"CONTACTS_PATH"));
+        let missing: Vec<_> = routed
+            .iter()
+            .filter(|name| !list.contains(&format!("    {name},")))
+            .collect();
+        assert_eq!(missing, Vec::<&&str>::new());
         assert!(!SECRET_PATHS.contains(&crate::bot_admin::BOT_CONFIG_PATH));
     }
 
