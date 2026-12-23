@@ -1,4 +1,4 @@
-//! 口は 8 つ (8 つ目の本番デプロイの確認 `GET /api/lineworks/deploy-check` は [`crate::deploy_check`])。どれも認証は持たない (入口は auth-worker からの Service Binding だけ。wrangler.toml と scripts/check-exposure.sh)。
+//! 口は 9 つ (9 つ目の本番デプロイの確認 `GET /api/lineworks/deploy-check` は [`crate::deploy_check`])。どれも認証は持たない (入口は auth-worker からの Service Binding だけ。wrangler.toml と scripts/check-exposure.sh)。
 //!
 //! ## `POST /api/internal/lineworks/send` (rust-alc-api の `alc-notify::lineworks_channels::send_text_internal` と同じ契約)
 //!
@@ -53,6 +53,14 @@
 //! - LINE WORKS が権限で断った (403) → 403 `{"error": "missing_scope", "scope": "directory.read", "message": …}`
 //!   (rust の notify の口と同じ)。ほかの失敗は 502 `upstream_error`
 //!
+//! ## `GET /api/internal/lineworks/contacts` (Refs ippoan/alc-app#1250)
+//!
+//! 社員アプリの連絡先 (Service Binding 専用。auth-worker の `/device/phone-contacts` が、登録済みの携帯の署名を確かめた
+//! 後にだけ呼ぶ)。**メンバーの携帯の番号を返すのはこの口だけ** (会社の全員を登録済みの携帯に見せると、オーナーが決めた)
+//! - tenant は users の口と同じ。bot はいつも既定のもの
+//! - 応答: 200 `[{"name": "姓 名", "login_id": "<email>" | null, "phones": ["090…"]}]` 名前順。名前の無いメンバー
+//!   (外部の連携用のアカウントなど) は出さない。失敗は users の口と同じ
+//!
 //! ## `POST /api/internal/lineworks/users/by-phone`
 //!
 //! 電話番号からメンバーを引く (Service Binding 専用。alc-tenko が、携帯への着信がどの社員からかを決めるときに呼ぶ)。
@@ -94,7 +102,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{middleware, Extension, Json, Router};
 use futures_util::lock::Mutex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::activity::{self, ActivityCache, ActivityError, LoginActivityEntry, DEFAULT_DAYS};
@@ -110,6 +118,7 @@ pub const TOKEN_PATH: &str = "/api/internal/lineworks/token";
 pub const MESSAGES_PATH: &str = "/api/internal/lineworks/messages";
 pub const USERS_PATH: &str = "/api/internal/lineworks/users";
 pub const USERS_BY_PHONE_PATH: &str = "/api/internal/lineworks/users/by-phone";
+pub const CONTACTS_PATH: &str = "/api/internal/lineworks/contacts";
 pub const LOGIN_ACTIVITY_PATH: &str = "/api/internal/lineworks/login-activity";
 pub const CHANNEL_INFO_PATH: &str = "/api/internal/lineworks/channel-info";
 pub const CHANNELS_PATH: &str = "/api/internal/lineworks/channels";
@@ -171,6 +180,7 @@ pub fn router() -> Router<SendState> {
         )
         .route(USERS_PATH, get(list_users))
         .route(USERS_BY_PHONE_PATH, post(users_by_phone))
+        .route(CONTACTS_PATH, get(contacts))
         .route(LOGIN_ACTIVITY_PATH, get(login_activity))
         .route(CHANNEL_INFO_PATH, get(channel_info))
         .route(CHANNELS_PATH, post(create_channel))
@@ -752,6 +762,36 @@ async fn list_users(
         .await
         .map_err(|e| state.read_failed(e, DIRECTORY_SCOPE))?;
     Ok(Json(members))
+}
+
+/// 社員アプリに出す連絡先 1 人
+#[derive(Debug, Serialize)]
+struct Contact {
+    name: String,
+    login_id: Option<String>,
+    phones: Vec<String>,
+}
+
+async fn contacts(
+    state: State<SendState>,
+    tenant: Extension<TenantId>,
+) -> Result<Json<Vec<Contact>>, ApiError> {
+    let query = Query(UsersQuery {
+        bot_config_id: None,
+    });
+    let Json(members) = list_users(state, tenant, query).await?;
+    let mut contacts: Vec<Contact> = members
+        .into_iter()
+        .filter_map(|m| {
+            Some(Contact {
+                name: m.user_name.filter(|n| !n.is_empty())?,
+                login_id: m.email,
+                phones: m.mobiles,
+            })
+        })
+        .collect();
+    contacts.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(Json(contacts))
 }
 
 async fn users_by_phone(

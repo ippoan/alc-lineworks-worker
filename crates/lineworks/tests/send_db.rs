@@ -1065,6 +1065,40 @@ async fn users_pages_and_bot_selection() {
     assert!(app.logs.lock().unwrap().is_empty());
 }
 
+/// contacts の口: 名前のあるメンバーだけを、名前順で、携帯の番号とログイン ID を付けて返す
+#[tokio::test]
+async fn contacts_have_names_and_phones() {
+    let t = tenant().await;
+    bot(t, "main", "lineworks", true).await;
+    let page = r#"{"users":[
+        {"userId":"a","userName":{"lastName":"乙","firstName":"次郎"},"email":"b@x.com","cellPhone":"+81 90-0000-0001","telephone":"03-0000-0000"},
+        {"userId":"b","userName":{"lastName":"丙"}},
+        {"userId":"c","userName":{},"cellPhone":"080-0000-0003"},
+        {"userId":"d","cellPhone":"080-0000-0004"},
+        {"userId":"e","userName":{"lastName":"丁","firstName":"四郎"},"cellPhone":"080-0000-0005","telephone":"070-0000-0006"}]}"#;
+    let app = app(Opts {
+        http: FakeLineworks::default().on_get(USERS_URL, 200, page, None),
+        ..Default::default()
+    })
+    .await;
+    let got = contacts(&app, Some(&t.to_string())).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (
+            200,
+            serde_json::json!([
+                {"name": "丁 四郎", "login_id": null, "phones": ["08000000005", "07000000006"]},
+                {"name": "丙", "login_id": null, "phones": []},
+                {"name": "乙 次郎", "login_id": "b@x.com", "phones": ["09000000001"]},
+            ])
+        )
+    );
+    assert!(app.logs.lock().unwrap().is_empty());
+    assert_eq!(contacts(&app, None).await.status, 401);
+    let empty = tenant().await.to_string();
+    assert_eq!(contacts(&app, Some(&empty)).await.status, 404);
+}
+
 /// by-phone の口: 携帯の番号の持ち主が 1 人に決まるものと、2 人以上が同じ番号のもの (誰かは返さない) を分けて返す。番号の一覧は返さず、users の口の JSON にも番号を出さない
 #[tokio::test]
 async fn users_by_phone_returns_single_owners() {

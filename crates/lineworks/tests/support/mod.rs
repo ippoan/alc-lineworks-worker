@@ -24,8 +24,8 @@ use futures_util::lock::Mutex;
 use lineworks::activity::ActivityCache;
 use lineworks::client::{Endpoints, Http, HttpError, HttpRequest, HttpResponse, TokenCache};
 use lineworks::{
-    router, DeployCheck, SendState, SentRecord, DEPLOY_CHECK_PATH, LOGIN_ACTIVITY_PATH,
-    MESSAGES_PATH, SEND_PATH, TOKEN_PATH, USERS_BY_PHONE_PATH, USERS_PATH,
+    router, DeployCheck, SendState, SentRecord, CONTACTS_PATH, DEPLOY_CHECK_PATH,
+    LOGIN_ACTIVITY_PATH, MESSAGES_PATH, SEND_PATH, TOKEN_PATH, USERS_BY_PHONE_PATH, USERS_PATH,
 };
 pub use lineworks::{CHANNELS_PATH, CHANNEL_INFO_PATH};
 use rsa::pkcs8::{EncodePrivateKey, LineEnding};
@@ -641,6 +641,10 @@ pub async fn get_path(app: &App, path: &str, tenant: Option<&str>, query: &str) 
 
 pub async fn users(app: &App, tenant: Option<&str>, query: &str) -> Got {
     get_path(app, USERS_PATH, tenant, query).await
+}
+
+pub async fn contacts(app: &App, tenant: Option<&str>) -> Got {
+    get_path(app, CONTACTS_PATH, tenant, "").await
 }
 
 pub async fn users_by_phone(app: &App, tenant: Option<&str>, body: serde_json::Value) -> Got {

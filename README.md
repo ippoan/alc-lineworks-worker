@@ -111,6 +111,12 @@ alc-internal-proxy には載せない)。tenant と bot の選び方は messages
 - `GET https://www.worksapis.com/v1.0/users` を scope `directory.read` で、`responseMetaData.nextCursor` が無くなるまで (cursor は符号化して query へ)
 - 200: `[{"user_id": "…", "user_name": "姓 名" | null, "email": "…" | null}]` (rust の `LineworksMember`。notify の `already_registered` は呼び手が足す)
 
+### `GET /api/internal/lineworks/contacts`
+
+社員アプリの連絡先 (Refs ippoan/alc-app#1250)。auth-worker の `/device/phone-contacts` が、登録済みの携帯の署名を確かめた後にだけ呼ぶ。
+応答は名前順の `[{"name":"姓 名","login_id":"…" | null,"phones":["090…"]}]` (携帯の番号だけ。名前の無いメンバーは出さない)。
+**メンバーの番号の一覧を返すのはこの口だけ**。tenant・失敗は users の口と同じで、bot はいつも既定のもの。
+
 ### `POST /api/internal/lineworks/users/by-phone`
 
 電話番号からメンバーを引く (alc-tenko が、携帯への着信がどの社員からかを決めるときに Service Binding で呼ぶ)。body は `{"numbers":["…"]}`、
