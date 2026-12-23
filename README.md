@@ -114,7 +114,7 @@ alc-internal-proxy には載せない)。tenant と bot の選び方は messages
 ### `GET /api/internal/lineworks/contacts`
 
 社員アプリの連絡先 (Refs ippoan/alc-app#1250)。auth-worker の `/device/phone-contacts` が、登録済みの携帯の署名を確かめた後にだけ呼ぶ。
-応答は名前順の `[{"name":"姓 名","login_id":"…" | null,"phones":["090…"]}]` (携帯の番号だけ。名前の無いメンバーは出さない)。
+応答は五十音順の `[{"name":"姓 名","kana":"セイ メイ" | null,"login_id":"…" | null,"phones":["090…"]}]` (携帯の番号だけ。名前の無いメンバーは出さない)。
 **メンバーの番号の一覧を返すのはこの口だけ**。tenant・失敗は users の口と同じで、bot はいつも既定のもの。
 
 ### `POST /api/internal/lineworks/users/by-phone`

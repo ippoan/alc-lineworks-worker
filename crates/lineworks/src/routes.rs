@@ -58,7 +58,8 @@
 //! 社員アプリの連絡先 (Service Binding 専用。auth-worker の `/device/phone-contacts` が、登録済みの携帯の署名を確かめた
 //! 後にだけ呼ぶ)。**メンバーの携帯の番号を返すのはこの口だけ** (会社の全員を登録済みの携帯に見せると、オーナーが決めた)
 //! - tenant は users の口と同じ。bot はいつも既定のもの
-//! - 応答: 200 `[{"name": "姓 名", "login_id": "<email>" | null, "phones": ["090…"]}]` 名前順。名前の無いメンバー
+//! - 応答: 200 `[{"name": "姓 名", "kana": "セイ メイ" | null, "login_id": "<email>" | null, "phones": ["090…"]}]` 五十音順
+//!   (フリガナの無い人は後ろ)。名前の無いメンバー
 //!   (外部の連携用のアカウントなど) は出さない。失敗は users の口と同じ
 //!
 //! ## `POST /api/internal/lineworks/users/by-phone`
@@ -769,6 +770,8 @@ async fn list_users(
 #[derive(Debug, Serialize)]
 struct Contact {
     name: String,
+    /// 「セイ メイ」(LINE WORKS に入れていなければ null)
+    kana: Option<String>,
     login_id: Option<String>,
     phones: Vec<String>,
 }
@@ -780,18 +783,30 @@ async fn contacts(
     let query = Query(UsersQuery {
         bot_config_id: None,
     });
+    let log = state.log.clone();
     let Json(members) = list_users(state, tenant, query).await?;
     let mut contacts: Vec<Contact> = members
         .into_iter()
         .filter_map(|m| {
             Some(Contact {
                 name: m.user_name.filter(|n| !n.is_empty())?,
+                kana: m.kana,
                 login_id: m.email,
                 phones: m.mobiles,
             })
         })
         .collect();
-    contacts.sort_by(|a, b| a.name.cmp(&b.name));
+    // 五十音順。フリガナの無い人は後ろに、名前の順で
+    contacts.sort_by(|a, b| {
+        (a.kana.is_none(), &a.kana, &a.name).cmp(&(b.kana.is_none(), &b.kana, &b.name))
+    });
+    // 件数だけ (名前・番号は出さない)
+    log(&format!(
+        "lineworks-contacts: listed {} with_kana {} with_mobile {}",
+        contacts.len(),
+        contacts.iter().filter(|c| c.kana.is_some()).count(),
+        contacts.iter().filter(|c| !c.phones.is_empty()).count(),
+    ));
     Ok(Json(contacts))
 }
 

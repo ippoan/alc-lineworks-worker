@@ -788,6 +788,9 @@ pub struct LineworksMember {
     /// **この型の JSON (users の口) には出さない**
     #[serde(skip)]
     pub mobiles: Vec<String>,
+    /// 「セイ メイ」(LINE WORKS のフリガナ。入れていなければ `None`)。社員アプリの contacts の口だけが使い、この型の JSON には出さない
+    #[serde(skip)]
+    pub kana: Option<String>,
 }
 
 /// トークルームの情報のうち使う項目 (名前だけ)
@@ -822,6 +825,17 @@ struct UserName {
     last_name: Option<String>,
     #[serde(rename = "firstName")]
     first_name: Option<String>,
+    #[serde(rename = "phoneticLastName")]
+    phonetic_last_name: Option<String>,
+    #[serde(rename = "phoneticFirstName")]
+    phonetic_first_name: Option<String>,
+}
+
+/// 「姓 名」(前後の空白は落とす)
+fn full_name(last: Option<String>, first: Option<String>) -> String {
+    format!("{} {}", last.unwrap_or_default(), first.unwrap_or_default())
+        .trim()
+        .to_owned()
 }
 
 #[derive(Deserialize)]
@@ -861,18 +875,18 @@ fn member(u: UserEntry) -> LineworksMember {
         .filter_map(|n| mobile(n))
         .collect();
     mobiles.dedup();
+    let (user_name, kana) = match u.user_name {
+        Some(n) => (
+            Some(full_name(n.last_name, n.first_name)),
+            Some(full_name(n.phonetic_last_name, n.phonetic_first_name)).filter(|k| !k.is_empty()),
+        ),
+        None => (None, None),
+    };
     LineworksMember {
         mobiles,
+        kana,
         user_id: u.user_id,
-        user_name: u.user_name.map(|n| {
-            format!(
-                "{} {}",
-                n.last_name.unwrap_or_default(),
-                n.first_name.unwrap_or_default()
-            )
-            .trim()
-            .to_owned()
-        }),
+        user_name,
         email: u.email,
     }
 }
@@ -1466,6 +1480,7 @@ pub(crate) mod tests {
             user_name: name.map(Into::into),
             email: email.map(Into::into),
             mobiles: Vec::new(),
+            kana: None,
         };
         assert_eq!(
             got,
