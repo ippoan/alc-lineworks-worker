@@ -942,12 +942,11 @@ mod tests {
         let list = &source[source.find("pub const SECRET_PATHS").unwrap()..];
         let list = &list[..list.find("];").unwrap()];
         assert!(routed.contains(&"CONTACTS_PATH"));
-        for name in routed {
-            assert!(
-                list.contains(&format!("    {name},")),
-                "{name} が SECRET_PATHS に無い"
-            );
-        }
+        let missing: Vec<_> = routed
+            .iter()
+            .filter(|name| !list.contains(&format!("    {name},")))
+            .collect();
+        assert_eq!(missing, Vec::<&&str>::new());
         assert!(!SECRET_PATHS.contains(&crate::bot_admin::BOT_CONFIG_PATH));
     }
 
