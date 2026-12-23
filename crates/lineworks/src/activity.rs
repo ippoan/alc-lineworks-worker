@@ -527,6 +527,7 @@ mod tests {
             user_name: Some(format!("名前 {id}")),
             email: email.map(Into::into),
             mobiles: Vec::new(),
+            kana: None,
         }
     }
 

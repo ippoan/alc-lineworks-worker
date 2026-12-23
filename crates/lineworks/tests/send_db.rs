@@ -1071,10 +1071,11 @@ async fn contacts_have_names_and_phones() {
     let t = tenant().await;
     bot(t, "main", "lineworks", true).await;
     let page = r#"{"users":[
-        {"userId":"a","userName":{"lastName":"乙","firstName":"次郎"},"email":"b@x.com","cellPhone":"+81 90-0000-0001","telephone":"03-0000-0000"},
+        {"userId":"a","userName":{"lastName":"乙","firstName":"次郎","phoneticLastName":"オツ","phoneticFirstName":"ジロウ"},"email":"b@x.com","cellPhone":"+81 90-0000-0001","telephone":"03-0000-0000"},
         {"userId":"b","userName":{"lastName":"丙"}},
         {"userId":"c","userName":{},"cellPhone":"080-0000-0003"},
         {"userId":"d","cellPhone":"080-0000-0004"},
+        {"userId":"f","userName":{"lastName":"戊","phoneticLastName":"ボ","phoneticFirstName":null}},
         {"userId":"e","userName":{"lastName":"丁","firstName":"四郎"},"cellPhone":"080-0000-0005","telephone":"070-0000-0006"}]}"#;
     let app = app(Opts {
         http: FakeLineworks::default().on_get(USERS_URL, 200, page, None),
@@ -1087,13 +1088,20 @@ async fn contacts_have_names_and_phones() {
         (
             200,
             serde_json::json!([
-                {"name": "丁 四郎", "login_id": null, "phones": ["08000000005", "07000000006"]},
-                {"name": "丙", "login_id": null, "phones": []},
-                {"name": "乙 次郎", "login_id": "b@x.com", "phones": ["09000000001"]},
+                {"name": "乙 次郎", "kana": "オツ ジロウ", "login_id": "b@x.com", "phones": ["09000000001"]},
+                {"name": "戊", "kana": "ボ", "login_id": null, "phones": []},
+                {"name": "丁 四郎", "kana": null, "login_id": null, "phones": ["08000000005", "07000000006"]},
+                {"name": "丙", "kana": null, "login_id": null, "phones": []},
             ])
         )
     );
-    assert!(app.logs.lock().unwrap().is_empty());
+    assert_eq!(
+        *app.logs.lock().unwrap(),
+        ["lineworks-contacts: listed 4 with_kana 2 with_mobile 2"]
+    );
+    // フリガナは users の口の JSON には出さない
+    let listed = users(&app, Some(&t.to_string()), "").await;
+    assert!(!String::from_utf8(listed.body).unwrap().contains("オツ"));
     assert_eq!(contacts(&app, None).await.status, 401);
     let empty = tenant().await.to_string();
     assert_eq!(contacts(&app, Some(&empty)).await.status, 404);
